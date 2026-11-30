@@ -181,23 +181,12 @@ pub(crate) fn record(
 
     let (sampler, _attr) = open_events(target.pid, period, opts.include_kernel)?;
     let mut sampler = sampler;
-    let images = load_images(target.pid, opts.language_unwind);
     let mut unwinder = LinuxUnwinder::new();
-    for image in &images {
-        image.register_unwind_modules(&mut unwinder);
-    }
     let mut unwind_cache = LinuxUnwindCache::new();
-    let go_images: Vec<GoImage> = images.iter().filter_map(|image| image.go.clone()).collect();
-    let python = opts
-        .language_unwind
-        .allows_python()
-        .then(|| python::attach_linux(target.pid))
-        .flatten();
-    let java = opts
-        .language_unwind
-        .allows_java()
-        .then(|| crate::java::attach_linux(target.pid))
-        .flatten();
+    let mut python = None;
+    let mut java = None;
+    let mut table = ImageTable::new(target.pid, opts.language_unwind);
+    table.sync(&mut unwinder, &mut unwind_cache, &mut python, &mut java);
 
     if !stop_requested(opts, session_stop)
         && let Err(errno) = sampler.enable()
@@ -212,21 +201,13 @@ pub(crate) fn record(
     }
     let _ = ready_tx.send(Ok(()));
 
-    let live_vm = python.is_some() || java.is_some();
     let started = Instant::now();
+    let maps_sync_period = Duration::from_millis(100);
+    let mut next_maps_sync = started + maps_sync_period;
     let mut next_refresh = started;
     let mut collector = SampleCollector::new();
     let mut perf_origin = None;
     let mut lost = 0u64;
-    let mut ctx = SampleContext {
-        pid: target.pid,
-        include_kernel: opts.include_kernel,
-        go_images: &go_images,
-        python: &python,
-        java: &java,
-        unwinder: &unwinder,
-        unwind_cache: &mut unwind_cache,
-    };
     loop {
         if stop_requested(opts, session_stop) {
             break;
@@ -237,27 +218,42 @@ pub(crate) fn record(
         {
             break;
         }
-        if Instant::now() >= next_refresh {
-            lost = lost.saturating_add(refresh(
-                &mut sampler,
+        if Instant::now() >= next_maps_sync {
+            table.sync(&mut unwinder, &mut unwind_cache, &mut python, &mut java);
+            next_maps_sync = Instant::now() + maps_sync_period;
+        }
+        {
+            let mut ctx = SampleContext {
+                pid: target.pid,
+                include_kernel: opts.include_kernel,
+                go_images: &table.go_images,
+                python: &python,
+                java: &java,
+                unwinder: &unwinder,
+                unwind_cache: &mut unwind_cache,
+            };
+            if Instant::now() >= next_refresh {
+                lost = lost.saturating_add(refresh(
+                    &mut sampler,
+                    &mut ctx,
+                    started,
+                    &mut perf_origin,
+                    &mut collector,
+                ));
+                next_refresh += interval;
+                let now = Instant::now();
+                if next_refresh < now {
+                    next_refresh = now;
+                }
+            }
+            lost = lost.saturating_add(take_samples(
+                &sampler,
                 &mut ctx,
                 started,
                 &mut perf_origin,
                 &mut collector,
             ));
-            next_refresh += interval;
-            let now = Instant::now();
-            if next_refresh < now {
-                next_refresh = now;
-            }
         }
-        lost = lost.saturating_add(take_samples(
-            &sampler,
-            &mut ctx,
-            started,
-            &mut perf_origin,
-            &mut collector,
-        ));
         let mut wake = next_refresh;
         if let Some(limit) = opts.duration {
             let end = started + limit;
@@ -265,6 +261,7 @@ pub(crate) fn record(
                 wake = end;
             }
         }
+        let live_vm = python.is_some() || java.is_some();
         if live_vm {
             poll_events(&mut sampler.events, wake, opts, session_stop);
         } else {
@@ -272,13 +269,25 @@ pub(crate) fn record(
         }
     }
     sampler.disable();
-    lost = lost.saturating_add(take_samples(
-        &sampler,
-        &mut ctx,
-        started,
-        &mut perf_origin,
-        &mut collector,
-    ));
+    table.sync(&mut unwinder, &mut unwind_cache, &mut python, &mut java);
+    {
+        let mut ctx = SampleContext {
+            pid: target.pid,
+            include_kernel: opts.include_kernel,
+            go_images: &table.go_images,
+            python: &python,
+            java: &java,
+            unwinder: &unwinder,
+            unwind_cache: &mut unwind_cache,
+        };
+        lost = lost.saturating_add(take_samples(
+            &sampler,
+            &mut ctx,
+            started,
+            &mut perf_origin,
+            &mut collector,
+        ));
+    }
     let elapsed = started.elapsed();
     if lost > 0 {
         tracing::warn!(lost, pid = target.pid, "perf ring buffer dropped samples");
@@ -300,7 +309,7 @@ pub(crate) fn record(
     };
     tracing::debug!(
         pid = target.pid,
-        images = images.len(),
+        images = table.images.len(),
         kernel_symbols = kernel_symbols.len(),
         "native symbol tables loaded"
     );
@@ -310,7 +319,7 @@ pub(crate) fn record(
         target.pid,
         comm,
         collector,
-        &images,
+        &table.images,
         &kernel_symbols,
         elapsed,
         interval,
@@ -1151,40 +1160,114 @@ fn kernel_frame(symbols: &[Kallsym], addr: u64, leaf: bool) -> Frame {
 
 const MAX_MAPPED_IMAGES: usize = 4096;
 
-fn load_images(pid: u32, language_unwind: anyprof_core::LanguageUnwind) -> Vec<UserImage> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
-    images_from_maps(pid, &text, language_unwind)
+struct ImageTable {
+    pid: u32,
+    language_unwind: anyprof_core::LanguageUnwind,
+    last_maps: String,
+    exe_anchor: Option<(String, u64)>,
+    seen_keys: std::collections::HashSet<(String, u64)>,
+    images: Vec<UserImage>,
+    go_images: Vec<GoImage>,
 }
 
-fn images_from_maps(
-    pid: u32,
-    text: &str,
-    language_unwind: anyprof_core::LanguageUnwind,
-) -> Vec<UserImage> {
-    let spans = maps::parse_maps(text);
-    let mut order = Vec::new();
-    let mut groups: HashMap<String, Vec<MapSpan>> = HashMap::new();
-    for span in spans {
-        let key = maps::live_path(&span.path).to_string();
-        if !groups.contains_key(&key) {
-            order.push(key.clone());
-        }
-        groups.entry(key).or_default().push(span);
-    }
-    let mut images = Vec::new();
-    for mapped_path in order.into_iter().take(MAX_MAPPED_IMAGES) {
-        let Some(group) = groups.remove(&mapped_path) else {
-            continue;
-        };
-        let open_path = maps::resolve_mapped_path(pid, &mapped_path);
-        images.push(image_from_group(
-            &mapped_path,
-            &open_path,
-            &group,
+impl ImageTable {
+    fn new(pid: u32, language_unwind: anyprof_core::LanguageUnwind) -> Self {
+        Self {
+            pid,
             language_unwind,
-        ));
+            last_maps: String::new(),
+            exe_anchor: None,
+            seen_keys: std::collections::HashSet::new(),
+            images: Vec::new(),
+            go_images: Vec::new(),
+        }
     }
-    images
+
+    fn sync(
+        &mut self,
+        unwinder: &mut LinuxUnwinder,
+        unwind_cache: &mut LinuxUnwindCache,
+        python: &mut Option<PythonVm>,
+        java: &mut Option<JavaVm>,
+    ) {
+        let Ok(text) = std::fs::read_to_string(format!("/proc/{}/maps", self.pid)) else {
+            return;
+        };
+        if text.is_empty() || text == self.last_maps {
+            if self.language_unwind.allows_java() && java.is_none() {
+                *java = crate::java::attach_linux(self.pid);
+            }
+            return;
+        }
+        self.last_maps = text;
+
+        let spans = maps::parse_maps(&self.last_maps);
+        let mut order = Vec::new();
+        let mut groups: HashMap<String, Vec<MapSpan>> = HashMap::new();
+        for span in spans {
+            let key = maps::live_path(&span.path).to_string();
+            if !groups.contains_key(&key) {
+                order.push(key.clone());
+            }
+            groups.entry(key).or_default().push(span);
+        }
+
+        if let Some((anchor_path, anchor_start)) = &self.exe_anchor {
+            let still_mapped = groups
+                .get(anchor_path)
+                .and_then(|g| g.iter().map(|s| s.start).min())
+                == Some(*anchor_start);
+            if !still_mapped && !groups.is_empty() {
+                // `execve` unmapped the initial executable and replaced the address space.
+                *unwinder = LinuxUnwinder::new();
+                *unwind_cache = LinuxUnwindCache::new();
+                *python = None;
+                *java = None;
+                self.exe_anchor = None;
+                self.seen_keys.clear();
+                self.images.clear();
+                self.go_images.clear();
+            }
+        }
+        if self.exe_anchor.is_none() {
+            self.exe_anchor = order.iter().find_map(|path| {
+                let g = groups.get(path)?;
+                g.iter().any(|s| s.executable).then(|| {
+                    let start = g.iter().map(|s| s.start).min().unwrap_or(0);
+                    (path.clone(), start)
+                })
+            });
+        }
+
+        let mut added_any = false;
+        for mapped_path in order {
+            if self.images.len() >= MAX_MAPPED_IMAGES {
+                break;
+            }
+            let Some(group) = groups.remove(&mapped_path) else {
+                continue;
+            };
+            let start = group.iter().map(|span| span.start).min().unwrap_or(0);
+            if !self.seen_keys.insert((mapped_path.clone(), start)) {
+                continue;
+            }
+            added_any = true;
+            let open_path = maps::resolve_mapped_path(self.pid, &mapped_path);
+            let image = image_from_group(&mapped_path, &open_path, &group, self.language_unwind);
+            image.register_unwind_modules(unwinder);
+            if let Some(go) = &image.go {
+                self.go_images.push(go.clone());
+            }
+            self.images.push(image);
+        }
+
+        if added_any && self.language_unwind.allows_python() && python.is_none() {
+            *python = python::attach_linux(self.pid);
+        }
+        if self.language_unwind.allows_java() && java.is_none() {
+            *java = crate::java::attach_linux(self.pid);
+        }
+    }
 }
 
 fn image_from_group(

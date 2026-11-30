@@ -24,11 +24,10 @@
 mod supported {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
+    use std::sync::Mutex;
     #[cfg(not(target_os = "macos"))]
-    use std::sync::{Mutex, MutexGuard};
-    use std::time::Duration;
-    #[cfg(not(target_os = "macos"))]
-    use std::time::Instant;
+    use std::sync::MutexGuard;
+    use std::time::{Duration, Instant};
 
     use anyprof_core::{Backend, Format, Runtime};
     use anyprof_java::JavaBackend;
@@ -109,10 +108,13 @@ public class AnyprofSpin {
       sink = nativeSpin(200000);
     }
   }
-  public static void jniOuter(String libPath) {
+  public static void jniOuter(String libPath, String readyPath) throws Exception {
     System.load(libPath);
     for (int warmup = 0; warmup < 20000; warmup++) {
       sink = nativeSpin(4);
+    }
+    if (readyPath != null && !readyPath.isEmpty()) {
+      java.nio.file.Files.write(java.nio.file.Path.of(readyPath), new byte[]{1});
     }
     jniCaller();
   }
@@ -137,7 +139,7 @@ public class AnyprofSpin {
       return;
     }
     if (mode.equals("jni")) {
-      jniOuter(args[1]);
+      jniOuter(args[1], args.length > 2 ? args[2] : "");
       return;
     }
     caller();
@@ -634,12 +636,14 @@ os.execv(java, [java, "-XX:CompileCommand=dontinline,AnyprofSpin.spin", "-cp", c
         if interpret {
             command.arg("-Xint");
         }
+        let ready = dir.join("ready");
         command
             .arg("-cp")
             .arg(&dir)
             .arg("AnyprofSpin")
             .arg("jni")
             .arg(cdylib)
+            .arg(&ready)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -647,16 +651,24 @@ os.execv(java, [java, "-XX:CompileCommand=dontinline,AnyprofSpin.spin", "-cp", c
             .spawn()
             .unwrap_or_else(|err| panic!("spawn {}: {err}", java.display()));
         let pid = child.id();
-        std::thread::sleep(Duration::from_millis(800));
-        if child.try_wait().ok().flatten().is_some() {
+        let wait_start = Instant::now();
+        while !ready.is_file() && wait_start.elapsed() < Duration::from_secs(10) {
+            if child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        if child.try_wait().ok().flatten().is_some() || !ready.is_file() {
+            let _ = child.kill();
+            let _ = child.wait();
             let _ = std::fs::remove_dir_all(&dir);
             if required() {
                 panic!(
-                    "the JNI Java fixture exited before sampling ({tag}, {})",
+                    "the JNI Java fixture did not enter jniCaller before sampling ({tag}, {})",
                     jdk.label
                 );
             }
-            eprintln!("skipping JNI java sample: the fixture exited");
+            eprintln!("skipping JNI java sample: the fixture did not reach jniCaller");
             return;
         }
         let started = JavaBackend.start(
@@ -1126,6 +1138,7 @@ pub extern "system" fn Java_AnyprofSpin_nativeSpin(
     #[cfg(target_os = "macos")]
     fn with_root(test_name: &str, body: fn()) {
         if std::env::var_os("ANYPROF_JAVA_WORKER").is_none() && unsafe { geteuid() } != 0 {
+            let _queue = LIVE_QUEUE.lock().unwrap_or_else(|err| err.into_inner());
             relaunch_under_sudo(test_name);
             return;
         }
@@ -1204,7 +1217,6 @@ pub extern "system" fn Java_AnyprofSpin_nativeSpin(
     /// four held that lock for about 41s, 42s, 62s, and 43s. The last waiter
     /// crossed the 180s file-lock timeout before it sampled. Waiting here
     /// first leaves that 180s for a lock another process did not release.
-    #[cfg(not(target_os = "macos"))]
     static LIVE_QUEUE: Mutex<()> = Mutex::new(());
 
     #[cfg(not(target_os = "macos"))]

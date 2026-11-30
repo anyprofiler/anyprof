@@ -111,7 +111,7 @@ fn record_auto_detects_a_busy_go_program() {
         .expect("spawn busy go");
     let pid = child.id();
     let started = std::time::Instant::now();
-    while started.elapsed() < Duration::from_secs(2) {
+    while started.elapsed() < Duration::from_secs(10) {
         let bytes = std::fs::read(&counter).unwrap_or_default();
         let value = if bytes.len() >= 8 {
             u64::from_le_bytes(bytes[..8].try_into().unwrap())

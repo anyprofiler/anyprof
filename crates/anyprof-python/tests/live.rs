@@ -21,6 +21,9 @@
 mod supported {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
+    use std::sync::Mutex;
+    #[cfg(not(target_os = "macos"))]
+    use std::sync::MutexGuard;
     use std::time::{Duration, Instant};
 
     use anyprof_core::{Backend, Format, Runtime};
@@ -954,7 +957,7 @@ pub extern "C" fn anyprof_ext_spin(iters: u64) -> u64 {
 
     fn wait_for_counter(path: &Path) -> bool {
         let started = Instant::now();
-        while read_counter(path) == 0 && started.elapsed() < Duration::from_secs(2) {
+        while read_counter(path) == 0 && started.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(10));
         }
         if read_counter(path) > 0 {
@@ -993,9 +996,12 @@ pub extern "C" fn anyprof_ext_spin(iters: u64) -> u64 {
         std::env::var("ANYPROF_REQUIRE_NATIVE").ok().as_deref() == Some("1")
     }
 
+    static LIVE_QUEUE: Mutex<()> = Mutex::new(());
+
     #[cfg(target_os = "macos")]
     fn with_root(test_name: &str, body: fn()) {
         if std::env::var_os("ANYPROF_PYTHON_WORKER").is_none() && unsafe { geteuid() } != 0 {
+            let _queue = LIVE_QUEUE.lock().unwrap_or_else(|err| err.into_inner());
             relaunch_under_sudo(test_name);
             return;
         }
@@ -1071,11 +1077,13 @@ pub extern "C" fn anyprof_ext_spin(iters: u64) -> u64 {
     #[cfg(not(target_os = "macos"))]
     struct LiveLock {
         path: PathBuf,
+        _queue: MutexGuard<'static, ()>,
     }
 
     #[cfg(not(target_os = "macos"))]
     impl LiveLock {
         fn acquire() -> Self {
+            let queue = LIVE_QUEUE.lock().unwrap_or_else(|err| err.into_inner());
             let path = std::env::temp_dir().join("anyprof-native-live.lock");
             let start = Instant::now();
             loop {
@@ -1084,7 +1092,12 @@ pub extern "C" fn anyprof_ext_spin(iters: u64) -> u64 {
                     .create_new(true)
                     .open(&path)
                 {
-                    Ok(_) => return Self { path },
+                    Ok(_) => {
+                        return Self {
+                            path,
+                            _queue: queue,
+                        };
+                    }
                     Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                         if start.elapsed() > Duration::from_secs(180) {
                             panic!("timed out waiting for {path:?}");

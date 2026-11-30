@@ -541,7 +541,7 @@ mod supported {
 
     fn wait_for_counter(path: &Path) -> bool {
         let started = Instant::now();
-        while read_counter(path) == 0 && started.elapsed() < Duration::from_secs(2) {
+        while read_counter(path) == 0 && started.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(10));
         }
         if read_counter(path) > 0 {

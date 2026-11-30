@@ -38,7 +38,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     SYMOPT_DISABLE_SYMSRV_AUTODETECT, SYMOPT_FAIL_CRITICAL_ERRORS, SYMOPT_IGNORE_NT_SYMPATH,
     SYMOPT_NO_PROMPTS, SYMOPT_UNDNAME, StackWalk64, SymCleanup, SymFromAddr,
     SymFunctionTableAccess64, SymGetModuleBase64, SymGetModuleInfo64, SymGetOptions,
-    SymInitializeW, SymSetOptions,
+    SymInitializeW, SymRefreshModuleList, SymSetOptions,
 };
 use windows_sys::Win32::System::ProcessStatus::GetModuleFileNameExW;
 use windows_sys::Win32::System::Threading::{
@@ -99,12 +99,12 @@ pub(crate) fn record(
         .allows_go()
         .then(|| load_go(target.pid))
         .flatten();
-    let python = opts
+    let mut python = opts
         .language_unwind
         .allows_python()
         .then(|| python::attach_process(process.handle))
         .flatten();
-    let java = opts
+    let mut java = opts
         .language_unwind
         .allows_java()
         .then(|| {
@@ -116,6 +116,8 @@ pub(crate) fn record(
     let _ = ready_tx.send(Ok(()));
 
     let started = Instant::now();
+    let module_sync_period = Duration::from_millis(150);
+    let mut next_module_sync = started + module_sync_period;
     let mut next = started;
     let mut collector = SampleCollector::new();
     loop {
@@ -127,6 +129,20 @@ pub(crate) fn record(
             .is_some_and(|limit| started.elapsed() >= limit)
         {
             break;
+        }
+        if Instant::now() >= next_module_sync {
+            unsafe {
+                let _ = SymRefreshModuleList(process.handle);
+            }
+            if opts.language_unwind == anyprof_core::LanguageUnwind::Python && python.is_none() {
+                python = python::attach_process(process.handle);
+            }
+            if opts.language_unwind == anyprof_core::LanguageUnwind::Java && java.is_none() {
+                java = java::attach_process(process.handle, &mut |addr, buf| {
+                    read_process(process.handle, addr, buf)
+                });
+            }
+            next_module_sync = Instant::now() + module_sync_period;
         }
         match sample_addresses(
             process.handle,
@@ -169,6 +185,9 @@ pub(crate) fn record(
         wait_until(next, opts, session_stop);
     }
     let elapsed = started.elapsed();
+    unsafe {
+        let _ = SymRefreshModuleList(process.handle);
+    }
 
     let comm = inspect(target.pid).and_then(|snapshot| snapshot.comm);
     let profile = finish_profile(

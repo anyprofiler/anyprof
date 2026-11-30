@@ -262,7 +262,7 @@ jobs:
 
           printf 'def nonroot_spin():\n    x = 0\n    while True:\n        x += 1\nnonroot_spin()\n' > /tmp/nonroot_spin.py
           codesign -dv "$PY314" || true
-          ANYPROF_DISABLE_XCTRACE=1 ./target/debug/anyprof rec -d 1s -f collapsed -o /tmp/nonroot-py.collapsed -- "$PY314" /tmp/nonroot_spin.py
+          ANYPROF_DISABLE_XCTRACE=1 ./target/debug/anyprof rec -d 2s -f collapsed -o /tmp/nonroot-py.collapsed -- "$PY314" -S /tmp/nonroot_spin.py
           grep -q "\[python\] nonroot_spin" /tmp/nonroot-py.collapsed
       - name: Upload viewer screenshots
         if: always()

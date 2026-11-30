@@ -123,6 +123,7 @@ pub fn record(
     symbols.sync_from_task(
         task.port,
         &mut unwinder,
+        &mut unwind_cache,
         &mut go_images,
         &mut python,
         &mut java,
@@ -151,6 +152,7 @@ pub fn record(
         symbols.sync_from_task(
             task.port,
             &mut unwinder,
+            &mut unwind_cache,
             &mut go_images,
             &mut python,
             &mut java,
@@ -248,6 +250,7 @@ pub fn record(
     symbols.sync_from_task(
         task.port,
         &mut unwinder,
+        &mut unwind_cache,
         &mut go_images,
         &mut python,
         &mut java,
@@ -1150,19 +1153,38 @@ impl SymbolTable {
         &mut self,
         task: task_t,
         unwinder: &mut MachUnwinder,
+        unwind_cache: &mut MachUnwindCache,
         go_images: &mut Vec<crate::go_sym::GoImage>,
         python: &mut Option<PythonVm>,
         java: &mut Option<JavaVm>,
     ) {
-        let info_addr = match self.info_addr {
-            Some(addr) => addr,
-            None => {
-                let Some(addr) = dyld_info_addr(task) else {
-                    return;
-                };
-                self.info_addr = Some(addr);
+        // Re-query `TASK_DYLD_INFO` rather than trusting a cached address
+        // forever: an in-place `execve` / `POSIX_SPAWN_SETEXEC` (for example
+        // `Python.framework/.../bin/python3.14` exec-ing
+        // `Python.app/Contents/MacOS/Python`) replaces the task's `vm_map_t`
+        // and ASLR slide while keeping the same Mach `task_t`.
+        let info_addr = match dyld_info_addr(task) {
+            Some(addr) => {
+                if self.info_addr != Some(addr) {
+                    if self.info_addr.is_some() {
+                        *unwinder = MachUnwinder::new();
+                        *unwind_cache = MachUnwindCache::new_in();
+                        go_images.clear();
+                        *python = None;
+                        *java = None;
+                        self.seen_dyld_count = None;
+                        self.seen_loads.clear();
+                        self.raw_images.clear();
+                        self.images.clear();
+                    }
+                    self.info_addr = Some(addr);
+                }
                 addr
             }
+            None => match self.info_addr {
+                Some(addr) => addr,
+                None => return,
+            },
         };
         let mut count_buf = [0u8; 4];
         if !read_task(task, info_addr.saturating_add(4), &mut count_buf) {
@@ -1170,13 +1192,20 @@ impl SymbolTable {
         }
         let current_count = u32::from_le_bytes(count_buf);
         if self.seen_dyld_count == Some(current_count) {
+            if self.language_unwind.allows_java() && java.is_none() {
+                *java = java::attach_mach(&self.raw_images, &mut |addr, buf| {
+                    read_task(task, addr, buf)
+                });
+            }
             return;
         }
-        let listed = remote_images(task);
-        if listed.is_empty() && current_count == 0 {
+        let (listed, complete) = remote_images_at(task, info_addr, current_count);
+        if listed.is_empty() {
             return;
         }
-        self.seen_dyld_count = Some(current_count);
+        if complete {
+            self.seen_dyld_count = Some(current_count);
+        }
 
         let mut added_any = false;
         for remote in listed {
@@ -1196,15 +1225,13 @@ impl SymbolTable {
             }
         }
 
-        if added_any {
-            if self.language_unwind.allows_python() && python.is_none() {
-                *python = python::attach_mach(&self.raw_images);
-            }
-            if self.language_unwind.allows_java() && java.is_none() {
-                *java = java::attach_mach(&self.raw_images, &mut |addr, buf| {
-                    read_task(task, addr, buf)
-                });
-            }
+        if added_any && self.language_unwind.allows_python() && python.is_none() {
+            *python = python::attach_mach(&self.raw_images);
+        }
+        if self.language_unwind.allows_java() && java.is_none() {
+            *java = java::attach_mach(&self.raw_images, &mut |addr, buf| {
+                read_task(task, addr, buf)
+            });
         }
     }
 
@@ -1381,29 +1408,53 @@ struct RemoteImage {
 }
 
 fn remote_images(task: task_t) -> Vec<RemoteImage> {
-    let Some(info_addr) = dyld_info_addr(task) else {
-        return Vec::new();
-    };
+    for _ in 0..20 {
+        let Some(info_addr) = dyld_info_addr(task) else {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        };
+        let mut count_buf = [0u8; 4];
+        let expected = if read_task(task, info_addr.saturating_add(4), &mut count_buf) {
+            u32::from_le_bytes(count_buf)
+        } else {
+            0
+        };
+        let (images, complete) = remote_images_at(task, info_addr, expected);
+        if !images.is_empty() && complete {
+            return images;
+        }
+        if !images.is_empty() && expected == 0 {
+            return images;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    dyld_info_addr(task)
+        .map(|addr| remote_images_at(task, addr, 0).0)
+        .unwrap_or_default()
+}
+
+fn remote_images_at(task: task_t, info_addr: u64, expected_count: u32) -> (Vec<RemoteImage>, bool) {
     let mut header = [0u8; 40];
     let has_dyld_slot = if read_task(task, info_addr, &mut header) {
         true
     } else if read_task(task, info_addr, &mut header[..16]) {
         false
     } else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let version = u32::from_le_bytes(header[0..4].try_into().unwrap());
     let count = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
     let array = u64::from_le_bytes(header[8..16].try_into().unwrap());
     if count == 0 || count > 4096 || array == 0 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     // `dyld_image_info` is three pointers: header, path, mtime.
     let mut raw = vec![0u8; count.saturating_mul(24)];
     if !read_remote(task, array, &mut raw) {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let mut images = Vec::with_capacity(count + 1);
+    let mut resolved_rows = 0usize;
     let (rows, _) = raw.as_chunks::<24>();
     for chunk in rows {
         let load = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
@@ -1411,7 +1462,10 @@ fn remote_images(task: task_t) -> Vec<RemoteImage> {
         if load == 0 {
             continue;
         }
-        let path = read_remote_cstr(task, path_ptr).unwrap_or_default();
+        let Some(path) = read_remote_cstr(task, path_ptr) else {
+            continue;
+        };
+        resolved_rows += 1;
         let end = image_end(task, load).unwrap_or(load.saturating_add(0x1000));
         images.push(RemoteImage { load, end, path });
     }
@@ -1430,7 +1484,8 @@ fn remote_images(task: task_t) -> Vec<RemoteImage> {
             });
         }
     }
-    images
+    let complete = resolved_rows == count && count == expected_count as usize;
+    (images, complete)
 }
 
 fn dyld_info_addr(task: task_t) -> Option<u64> {
