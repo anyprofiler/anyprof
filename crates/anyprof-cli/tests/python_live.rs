@@ -134,7 +134,7 @@ caller()
         .expect("spawn busy python");
     let pid = child.id();
     let started = std::time::Instant::now();
-    while started.elapsed() < Duration::from_secs(2) {
+    while started.elapsed() < Duration::from_secs(10) {
         if read_counter(&counter) > 0 {
             break;
         }

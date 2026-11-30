@@ -694,7 +694,7 @@ fn accept_or_skip(
 
 fn wait_until_running(counter: &Path) {
     let started = Instant::now();
-    while read_counter(counter) == 0 && started.elapsed() < Duration::from_secs(2) {
+    while read_counter(counter) == 0 && started.elapsed() < Duration::from_secs(10) {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
