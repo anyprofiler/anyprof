@@ -186,7 +186,8 @@ jobs:
             fi
           fi
 
-          for ARCHIVE in target/distrib/anyprof-cli-*-apple-darwin.tar.xz; do
+          for TARGET in ${{ join(matrix.targets, ' ') }}; do
+            ARCHIVE="target/distrib/anyprof-cli-${TARGET}.tar.xz"
             [ -f "$ARCHIVE" ] || continue
             WORK="$RUNNER_TEMP/repack-$$"
             rm -rf "$WORK"
@@ -346,10 +347,32 @@ jobs:
           pattern: artifacts-*
           path: artifacts
           merge-multiple: true
-      - name: Cleanup
+      - name: Cleanup and verify release checksums
+        shell: bash
         run: |
+          set -euo pipefail
           # Remove the granular manifests
           rm -f artifacts/*-dist-manifest.json
+          (
+            cd artifacts
+            for f in *.sha256; do
+              sha256sum -c "$f"
+            done
+            sha256sum -c sha256.sum
+            for f in anyprof-cli-*.tar.xz anyprof-cli-*.zip; do
+              [ -f "$f" ] || continue
+              actual=$(sha256sum "$f" | awk '{print $1}')
+              manifest_sha=$(jq -r --arg name "$f" '.artifacts[$name].checksums.sha256' dist-manifest.json)
+              if [ "$actual" != "$manifest_sha" ]; then
+                echo "dist-manifest.json checksum mismatch for $f: actual=$actual manifest=$manifest_sha" >&2
+                exit 1
+              fi
+              if ! grep -Fq "$actual" anyprof-cli-installer.sh; then
+                echo "anyprof-cli-installer.sh missing checksum $actual for $f" >&2
+                exit 1
+              fi
+            done
+          )
       - name: Create GitHub Release
         env:
           PRERELEASE_FLAG: "${{ fromJson(steps.host.outputs.manifest).announcement_is_prerelease && '--prerelease' || '' }}"
