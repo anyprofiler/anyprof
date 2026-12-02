@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.15 - 2026-12-02
+
+- Fixed an off-by-one V8 `.cpuprofile` `timeDeltas` alignment bug in `anyprof-export` (`cpuprofile.rs` and `trace.rs`): per the V8 CDP `Profiler.Profile` specification, `timeDeltas[i]` is the microsecond interval elapsed *before* `samples[i]` (since `startTime` for `i = 0`, or since `samples[i - 1]`). Previously `anyprof` attributed `timeDeltas[i]` as `samples[i]`'s own duration starting at `0`, assigning the entire pre-first-sample silence `[startTime, t[0])` to `samples[0]` and shifting subsequent sample durations by one step.
+- Stacked V8 `(program)` host/runtime activity (`programRows`) in neutral grey above active stack samples on the viewer timeline (`trace.rs`, `query.rs`, `app.js`), scaled against physical time-bucket span for `sampled-time` profiles so timeline plateaus and peaks match Chrome DevTools' `CPU` overview strip.
+- Improved `.cpuprofile` & viewer UX: classified browser URL schemes (`http://`, `https://`, `chrome://`, `chrome-extension://`, `devtools://`, `edge://`) as `Runtime::Browser`, defaulted the flat `Functions` tab to `Self Weight ⌄` (matching Chrome DevTools' `Bottom-up`), added a quick-switch bar when sorting un-inverted top-down `Call Tree` by `Self Weight`, and displayed aggregated function totals in `Selected function` when inspecting `Functions` or `Source`.
+
 ## 0.1.14 - 2026-12-02
 
 - Fixed a `cargo-dist` macOS release signing race in `.github/workflows/release.yml` where a later-scheduled macOS `build-local-artifacts` runner (`x86_64-apple-darwin`) fetched an earlier runner's archive (`aarch64-apple-darwin.tar.xz`), re-signed it locally under a wildcard glob, and wrote a mismatched SHA-256 into `dist-manifest.json`, `sha256.sum`, and `anyprof-cli-installer.sh` (breaking `anyprof update` and the shell installer on Apple Silicon in `0.1.13`). Each macOS build job now signs strictly its own `matrix.targets` archive, and the `host` job verifies all `.sha256`, `sha256.sum`, `dist-manifest.json`, and `anyprof-cli-installer.sh` checksums before publishing a GitHub Release.
