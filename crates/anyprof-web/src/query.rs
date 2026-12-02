@@ -558,6 +558,7 @@ pub(crate) fn timeline_json(trace: &Trace, query: &str) -> Result<Vec<u8>, Strin
         "start": activity.start,
         "end": activity.end,
         "rows": activity.rows,
+        "programRows": activity.program_rows,
     })))
 }
 

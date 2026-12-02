@@ -52,6 +52,7 @@ const state = {
   query: "",
   sortKey: "weight",
   sortDir: -1,
+  userSorted: false,
   tracks: null,
   view: null,
   selection: null,
@@ -590,7 +591,7 @@ async function refreshTimeline() {
   const view = state.view;
   const width = Math.max(1, ($("timeline-rows") || document.body).clientWidth || 600);
   const plot = Math.max(1, width - GUTTER);
-  const buckets = Math.max(16, Math.min(140, Math.floor(plot / 8)));
+  const buckets = Math.max(16, Math.min(220, Math.floor(plot / 5)));
   const params = new URLSearchParams();
   params.set("start", String(view.start));
   params.set("end", String(view.end));
@@ -638,13 +639,28 @@ function drawTimeline() {
   const ctx = canvas.getContext("2d");
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
   const mark = cssColor("--mark", "#4c8fd6");
+  const progColor = isDark() ? "#6e7888" : "#8e98a8";
   const track = cssColor("--track", "#f3f6fa");
   const line = cssColor("--line", "#d2d2d7");
   const ink = cssColor("--muted", "#5c5c63");
   const rows = data.rows || [];
-  let max = 1;
-  for (const row of rows) for (const value of row) if (Number(value) > max) max = Number(value);
+  const programRows = data.programRows || [];
   const span = Math.max(1, Number(data.end) - Number(data.start));
+  let max = 1;
+  let maxBuckets = 0;
+  for (let r = 0; r < rows.length; r += 1) {
+    const row = rows[r] || [];
+    const prow = programRows[r] || [];
+    if (row.length > maxBuckets) maxBuckets = row.length;
+    for (let b = 0; b < row.length; b += 1) {
+      const totalVal = Number(row[b] || 0) + Number(prow[b] || 0);
+      if (totalVal > max) max = totalVal;
+    }
+  }
+  const bucketSpan = maxBuckets > 0 ? span / maxBuckets : 1;
+  const scaleMax = (state.session && state.session.weightKind === "sampled-time")
+    ? Math.max(max, bucketSpan)
+    : max;
   ctx.font = "11px -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif";
   threads.forEach((thread, index) => {
     const y = index * TRACK;
@@ -662,24 +678,36 @@ function drawTimeline() {
   threads.forEach((_, index) => {
     const y = index * TRACK;
     const row = rows[index] || [];
+    const prow = programRows[index] || [];
     const bucketWidth = plotWidth / Math.max(1, row.length);
     // Keep each mark narrower than its slot so a uniform series stays a crisp comb.
-    const markWidth = Math.min(2.5, Math.max(1, bucketWidth * 0.34));
+    const markWidth = Math.min(3, Math.max(1, bucketWidth * 0.46));
     const maxBar = TRACK - 6;
-    row.forEach((value, bucket) => {
-      if (!value) return;
-      const share = Math.max(0, Math.min(1, Number(value) / max));
-      const bar = 3 + (maxBar - 3) * share;
-      ctx.save();
-      ctx.globalAlpha = 0.48 + 0.52 * share;
-      ctx.fillStyle = mark;
-      ctx.fillRect(
-        gutter + bucket * bucketWidth + (bucketWidth - markWidth) / 2,
-        y + TRACK - 3 - bar,
-        markWidth,
-        bar
-      );
-      ctx.restore();
+    row.forEach((rawActive, bucket) => {
+      const activeVal = Number(rawActive || 0);
+      const progVal = Number(prow[bucket] || 0);
+      const totalVal = activeVal + progVal;
+      if (totalVal <= 0) return;
+      const totalShare = Math.max(0, Math.min(1, totalVal / scaleMax));
+      const activeShare = Math.max(0, Math.min(1, activeVal / scaleMax));
+      const totalBar = Math.max(1, Math.round(maxBar * totalShare));
+      const activeBar = activeVal > 0 ? Math.min(totalBar, Math.max(1, Math.round(maxBar * activeShare))) : 0;
+      const progBar = Math.max(0, totalBar - activeBar);
+      const x = gutter + bucket * bucketWidth + (bucketWidth - markWidth) / 2;
+      if (progBar > 0) {
+        ctx.save();
+        ctx.globalAlpha = 0.72;
+        ctx.fillStyle = progColor;
+        ctx.fillRect(x, y + TRACK - 3 - totalBar, markWidth, progBar);
+        ctx.restore();
+      }
+      if (activeBar > 0) {
+        ctx.save();
+        ctx.globalAlpha = 0.56 + 0.44 * activeShare;
+        ctx.fillStyle = mark;
+        ctx.fillRect(x, y + TRACK - 3 - activeBar, markWidth, activeBar);
+        ctx.restore();
+      }
     });
     ctx.strokeStyle = line;
     ctx.beginPath();
@@ -968,9 +996,15 @@ function bindTimelineDrag(canvas) {
     const bStart = Math.round(Number(data.start) + (span * bucket) / row.length);
     const bEnd = Math.round(Number(data.start) + (span * (bucket + 1)) / row.length);
     const thread = state.session.threads[rowIdx];
+    const activeW = Number(row[bucket] || 0);
+    const progRow = (data.programRows || [])[rowIdx] || [];
+    const progW = Number(progRow[bucket] || 0);
+    const weightSummary = progW > 0
+      ? formatWeight(activeW + progW) + " (" + formatWeight(activeW) + " stack + " + formatWeight(progW) + " program)"
+      : formatWeight(activeW);
     tip.hidden = false;
-    tip.textContent = (thread ? thread.name + "  ·  " : "") + formatRange(bStart, bEnd) + "  ·  " + formatWeight(row[bucket]);
-    tip.style.left = Math.min(event.clientX + 12, window.innerWidth - 360) + "px";
+    tip.textContent = (thread ? thread.name + "  ·  " : "") + formatRange(bStart, bEnd) + "  ·  " + weightSummary;
+    tip.style.left = Math.min(event.clientX + 12, window.innerWidth - 420) + "px";
     tip.style.top = event.clientY + 14 + "px";
   });
 
@@ -1344,6 +1378,26 @@ function renderTree(host, focusId) {
     renderFlameZoomBar(focusBar);
     table.append(focusBar);
   }
+  if (!host && !isDiff() && !state.invert && state.sortKey === "self") {
+    const hintBar = el("div", "flame-bar");
+    hintBar.dataset.testid = "self-sort-hint";
+    const copy = el("div", "flame-crumbs");
+    copy.append(
+      el(
+        "span",
+        "muted",
+        "Top-down Call Tree sorts siblings inside each expanded branch — deep leaf hotspots stay nested."
+      )
+    );
+    const toFn = el("button", "mini", "Functions (Bottom-up)");
+    toFn.type = "button";
+    toFn.addEventListener("click", () => setPane("functions"));
+    const toInv = el("button", "mini", "Invert Call Tree");
+    toInv.type = "button";
+    toInv.addEventListener("click", () => $("invert").click());
+    hintBar.append(copy, toFn, toInv);
+    table.append(hintBar);
+  }
   table.append(columnHeader());
   const scroll = el("div", "scroll");
   scroll.dataset.testid = "tree-scroll";
@@ -1429,6 +1483,7 @@ function columnHeader() {
 }
 
 function setSort(key) {
+  state.userSorted = true;
   if (state.sortKey === key) state.sortDir *= -1;
   else {
     state.sortKey = key;
@@ -1714,8 +1769,11 @@ function renderFunctions() {
       }
       line.addEventListener("click", () => {
         state.selectedFrame = row.frame;
-        const candidate = state.tree.nodes.find((item) => item.frame === row.frame);
-        state.selectedNode = candidate ? candidate.id : null;
+        let best = null;
+        for (const item of state.tree.nodes) {
+          if (item.frame === row.frame && (!best || item.weight > best.weight)) best = item;
+        }
+        state.selectedNode = best ? best.id : null;
         renderFunctions();
         renderInspector();
       });
@@ -2498,8 +2556,9 @@ function renderInspector() {
   if (frame.module) addDetail(detail, "Module", frame.module);
   if (frame.address) addDetail(detail, "Address", frame.address);
   addDetail(detail, "System library", frame.system ? "yes" : "no");
+  const preferFunctionTotals = state.pane === "functions" || state.pane === "source";
   if (diffMode) {
-    const src = node || row || {};
+    const src = (preferFunctionTotals ? (row || node) : (node || row)) || {};
     const base = Number(src.baseline || 0);
     const comp = Number(src.comparison || 0);
     const d = Number(src.delta || 0);
@@ -2509,8 +2568,9 @@ function renderInspector() {
     addDetail(detail, "Δ Weight", formatSignedWeight(d) + " (" + formatSignedPercent(d, base) + ")");
     addDetail(detail, "Δ Self", formatSignedWeight(ds));
   } else {
-    const weight = node ? node.weight : row ? row.weight : 0;
-    const self = node ? node.self : row ? row.self : 0;
+    const src = preferFunctionTotals ? (row || node) : (node || row);
+    const weight = src ? src.weight : 0;
+    const self = src ? src.self : 0;
     addDetail(detail, "Weight", formatWeight(weight) + " (" + formatPercent(weight, state.tree.total) + ")");
     addDetail(detail, "Self Weight", formatWeight(self) + " (" + formatPercent(self, state.tree.total) + ")");
   }
@@ -2528,10 +2588,15 @@ function setPane(name) {
     state.previousPane = state.pane;
   }
   state.pane = name;
+  if (!isDiff() && !state.userSorted && name !== "source") {
+    state.sortKey = name === "functions" ? "self" : "weight";
+    state.sortDir = -1;
+  }
   for (const button of document.querySelectorAll(".tabs button")) {
     button.setAttribute("aria-selected", button.dataset.pane === name ? "true" : "false");
   }
   renderPane();
+  if (state.tree) renderInspector();
 }
 
 function onKey(event) {

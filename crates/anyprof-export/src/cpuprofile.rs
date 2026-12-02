@@ -1,12 +1,13 @@
 //! V8 `.cpuprofile` JSON, the document `Profiler.stop` returns from Node and Chrome.
 //!
 //! Node ids form a tree. `samples` names the leaf of each sample and `timeDeltas`
-//! is that sample's weight in microseconds. Call-frame line and column numbers
-//! are 0-based; the unified profile uses 1-based lines. `(root)` frames are
-//! dropped. A `[runtime] name` prefix is honored. `convert` writes that prefix
-//! and `scriptId` `"0"` with `startTime` 0. An unprefixed name in that shape is
-//! native, because the file does not say which runtime it was. Any other
-//! unprefixed name uses the runtime passed to [`import_cpuprofile`].
+//! records microseconds elapsed since the previous sample (or `startTime` for
+//! `timeDeltas[0]`). Call-frame line and column numbers are 0-based; the unified
+//! profile uses 1-based lines. `(root)` frames are dropped. A `[runtime] name`
+//! prefix is honored. `convert` writes that prefix and `scriptId` `"0"` with
+//! `startTime` 0. An unprefixed name in that shape is native, because the file
+//! does not say which runtime it was. Any other unprefixed name uses the runtime
+//! passed to [`import_cpuprofile`].
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -24,18 +25,25 @@ pub fn import_cpuprofile(bytes: &[u8], default_runtime: Runtime) -> Result<Profi
     let root = document_root(&value)?;
     let parsed = parse_nodes(node_array(root)?)?;
     let samples = number_array(root.get("samples"));
-    let deltas = time_deltas(root.get("timeDeltas"));
+    let raw_deltas = raw_time_deltas(root.get("timeDeltas"));
     // scriptId 0 and startTime 0 is the rebuilt tree. The caller's runtime is
     // not in that file, so it must not be stamped onto a bare name.
     let rebuilt = is_rebuilt_cpuprofile(root);
     let stacks = if samples.is_empty() {
         stacks_from_hit_counts(&parsed, default_runtime, rebuilt)?
     } else {
-        stacks_from_samples(&parsed, &samples, &deltas, default_runtime, rebuilt)?
+        stacks_from_samples(
+            &parsed,
+            root,
+            &samples,
+            &raw_deltas,
+            default_runtime,
+            rebuilt,
+        )?
     };
 
-    let start = root.get("startTime").and_then(Value::as_u64).unwrap_or(0);
-    let end = root.get("endTime").and_then(Value::as_u64).unwrap_or(0);
+    let start = timestamp_us(root.get("startTime")).unwrap_or(0);
+    let end = timestamp_us(root.get("endTime")).unwrap_or(0);
     let duration = end
         .checked_sub(start)
         .map(Duration::from_micros)
@@ -229,26 +237,130 @@ fn source_position(value: Option<&Value>) -> Option<u32> {
     }
 }
 
+/// Microsecond offset from `startTime` and duration of one genuine V8 sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct V8Span {
+    pub start_us: u64,
+    pub weight_us: u64,
+}
+
+/// Convert V8 `timeDeltas` into `(start_us, weight_us)` per sample, returning
+/// `(spans, timeline_end_us, adjusted_non_positive_deltas)`.
+///
+/// Per the V8 CDP `Profiler.Profile` specification (and Chrome DevTools'
+/// `CPUProfileDataModel`), `timeDeltas[i]` is the time interval in microseconds
+/// elapsed *before* `samples[i]` (since `samples[i - 1]`, or since `startTime`
+/// when `i == 0`). Thus:
+/// - `[0, timeDeltas[0])` occurred before the first sample was captured;
+/// - `samples[i]` (`i < N - 1`) starts at `t[i]` and lasts `timeDeltas[i + 1]`;
+/// - `samples[N - 1]` lasts `(endTime - startTime) - t[N - 1]` when `endTime`
+///   extends past `t[N - 1]`, or the mean inter-sample step otherwise.
+pub(crate) fn v8_sample_spans(root: &Value, raw_deltas: &[i64]) -> (Vec<V8Span>, u64, u64) {
+    let n = raw_deltas.len();
+    if n == 0 {
+        return (Vec::new(), 0, 0);
+    }
+    let start_us = timestamp_us(root.get("startTime")).unwrap_or(0);
+    let end_us = timestamp_us(root.get("endTime")).unwrap_or(0);
+    let wall_span_us = end_us.saturating_sub(start_us);
+
+    let mut adjusted = 0_u64;
+    let first_offset_us = match raw_deltas[0] {
+        d if d >= 0 => u64::try_from(d).unwrap_or(u64::MAX),
+        _ => {
+            adjusted = adjusted.saturating_add(1);
+            0
+        }
+    };
+
+    let mut spans = Vec::with_capacity(n);
+    let mut cursor_us = first_offset_us;
+    for &next_delta in &raw_deltas[1..] {
+        let dur_us = if next_delta > 0 {
+            u64::try_from(next_delta).unwrap_or(u64::MAX)
+        } else {
+            adjusted = adjusted.saturating_add(1);
+            1
+        };
+        spans.push(V8Span {
+            start_us: cursor_us,
+            weight_us: dur_us,
+        });
+        cursor_us = cursor_us.saturating_add(dur_us);
+    }
+
+    let last_dur_us = if wall_span_us > cursor_us {
+        wall_span_us - cursor_us
+    } else if n > 1 && cursor_us > first_offset_us {
+        ((cursor_us - first_offset_us) / (n as u64 - 1)).max(1)
+    } else {
+        first_offset_us.max(1)
+    };
+    spans.push(V8Span {
+        start_us: cursor_us,
+        weight_us: last_dur_us,
+    });
+
+    let timeline_end_us = wall_span_us.max(cursor_us.saturating_add(last_dur_us));
+    (spans, timeline_end_us, adjusted)
+}
+
+pub(crate) fn timestamp_us(value: Option<&Value>) -> Option<u64> {
+    let value = value?;
+    if let Some(number) = value.as_u64() {
+        return Some(number);
+    }
+    if let Some(number) = value.as_i64() {
+        return u64::try_from(number).ok();
+    }
+    let number = value.as_f64()?;
+    if number.is_finite() && number >= 0.0 && number <= u64::MAX as f64 {
+        Some(number.round() as u64)
+    } else {
+        None
+    }
+}
+
+fn sample_ids_repeat_u64(samples: &[u64]) -> bool {
+    let mut seen = HashSet::with_capacity(samples.len());
+    samples.iter().any(|id| !seen.insert(*id))
+}
+
 fn stacks_from_samples(
     parsed: &Parsed,
+    root: &Value,
     samples: &[u64],
-    deltas: &[u64],
+    raw_deltas: &[i64],
     default_runtime: Runtime,
     rebuilt: bool,
 ) -> Result<Vec<Stack>, Error> {
     let mut order = Vec::new();
     let mut totals: HashMap<Vec<Frame>, u64> = HashMap::new();
-    for (index, sample) in samples.iter().enumerate() {
-        let weight = deltas
-            .get(index)
-            .copied()
-            .filter(|weight| *weight > 0)
-            .unwrap_or(1);
-        let frames = walk_stack(parsed, *sample, default_runtime, rebuilt)?;
-        if frames.is_empty() {
-            continue;
+    let is_v8_series =
+        !rebuilt && raw_deltas.len() == samples.len() && sample_ids_repeat_u64(samples);
+    if is_v8_series {
+        let (spans, _, _) = v8_sample_spans(root, raw_deltas);
+        for (sample, span) in samples.iter().zip(spans.iter()) {
+            let frames = walk_stack(parsed, *sample, default_runtime, rebuilt)?;
+            if frames.is_empty() {
+                continue;
+            }
+            add_stack(&mut order, &mut totals, frames, span.weight_us.max(1));
         }
-        add_stack(&mut order, &mut totals, frames, weight);
+    } else {
+        for (index, sample) in samples.iter().enumerate() {
+            let weight = raw_deltas
+                .get(index)
+                .copied()
+                .filter(|delta| *delta > 0)
+                .and_then(|delta| u64::try_from(delta).ok())
+                .unwrap_or(1);
+            let frames = walk_stack(parsed, *sample, default_runtime, rebuilt)?;
+            if frames.is_empty() {
+                continue;
+            }
+            add_stack(&mut order, &mut totals, frames, weight);
+        }
     }
     Ok(finish(order, totals))
 }
@@ -400,17 +512,20 @@ fn node_array(root: &Value) -> Result<&[Value], Error> {
 }
 
 /// V8 occasionally records a negative delta when samples arrive out of order.
-/// Keep one entry per sample so later deltas stay aligned with `samples`.
-fn time_deltas(value: Option<&Value>) -> Vec<u64> {
+/// Keep one signed entry per sample so later deltas stay aligned with `samples`.
+fn raw_time_deltas(value: Option<&Value>) -> Vec<i64> {
     value
         .and_then(Value::as_array)
         .map(|values| {
             values
                 .iter()
                 .map(|delta| {
-                    delta
-                        .as_i64()
-                        .map_or(0, |delta| delta.max(0).unsigned_abs())
+                    delta.as_i64().unwrap_or_else(|| {
+                        delta
+                            .as_f64()
+                            .filter(|n| n.is_finite())
+                            .map_or(0, |n| n.round() as i64)
+                    })
                 })
                 .collect()
         })
@@ -674,6 +789,8 @@ mod tests {
             {"id": 2, "callFrame": {"functionName": "a", "url": "", "lineNumber": -1, "columnNumber": -1}},
             {"id": 3, "callFrame": {"functionName": "b", "url": "", "lineNumber": -1, "columnNumber": -1}}
           ],
+          "startTime": 1000,
+          "endTime": 1601,
           "samples": [2, 2, 3],
           "timeDeltas": [100, -5, 300]
         }"#;
@@ -686,8 +803,38 @@ mod tests {
                 .unwrap()
                 .weight
         };
-        assert_eq!(weight("a"), 101);
-        assert_eq!(weight("b"), 300);
+        // Sample 0 (`a`) is observed at +100 µs; its interval to sample 1 is `-5` -> clamped to 1 µs.
+        // Sample 1 (`a`) is at +101 µs; its interval to sample 2 is 300 µs -> `a` totals 301 µs.
+        // Sample 2 (`b`) is at +401 µs and runs until `endTime - startTime = 601 µs` -> 200 µs.
+        assert_eq!(weight("a"), 301);
+        assert_eq!(weight("b"), 200);
+    }
+
+    #[test]
+    fn v8_initial_time_delta_is_pre_sample_gap_not_first_sample_weight() {
+        let raw = r#"{
+          "nodes": [
+            {"id": 1, "callFrame": {"functionName": "(root)", "scriptId": "0", "url": "", "lineNumber": -1, "columnNumber": -1}, "children": [2, 3]},
+            {"id": 2, "callFrame": {"functionName": "(program)", "scriptId": "0", "url": "", "lineNumber": -1, "columnNumber": -1}, "children": []},
+            {"id": 3, "callFrame": {"functionName": "render", "scriptId": "42", "url": "app.js", "lineNumber": 0, "columnNumber": 10}, "children": []}
+          ],
+          "startTime": 1000000.0,
+          "endTime": 1010000.0,
+          "samples": [2, 3, 3],
+          "timeDeltas": [4500, 1500, 2000]
+        }"#;
+        let profile = import_cpuprofile(raw.as_bytes(), Runtime::Browser).unwrap();
+        assert_eq!(profile.duration, Duration::from_micros(10_000));
+        let weight = |name: &str| {
+            profile
+                .stacks
+                .iter()
+                .find(|stack| stack.frames[0].name == name)
+                .unwrap()
+                .weight
+        };
+        assert_eq!(weight("(program)"), 1_500);
+        assert_eq!(weight("render"), 4_000);
     }
 
     #[test]
