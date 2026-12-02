@@ -228,8 +228,10 @@ pub struct Activity {
     pub start: u64,
     /// Exclusive end tick.
     pub end: u64,
-    /// `rows[thread][bucket]`.
+    /// Active stack sample weight `rows[thread][bucket]` (excludes `(idle)` and `(program)`).
     pub rows: Vec<Vec<u64>>,
+    /// V8 `(program)` host/runtime sample weight `program_rows[thread][bucket]`.
+    pub program_rows: Vec<Vec<u64>>,
 }
 
 impl Trace {
@@ -611,18 +613,21 @@ pub fn activity(trace: &Trace, start: u64, end: u64, buckets: usize) -> Result<A
             start,
             end,
             rows: vec![vec![0; buckets]; trace.threads.len()],
+            program_rows: vec![vec![0; buckets]; trace.threads.len()],
         });
     }
     let mut rows = vec![vec![0_u64; buckets]; trace.threads.len()];
+    let mut program_rows = vec![vec![0_u64; buckets]; trace.threads.len()];
     let span = end - start;
     for sample in &trace.samples {
-        if trace
+        let leaf_name = trace
             .stack(sample.stack)
             .last()
-            .is_some_and(|leaf| crate::cpuprofile::is_idle_name(&trace.frames[*leaf as usize].name))
-        {
+            .map(|leaf| trace.frames[*leaf as usize].name.as_str());
+        if leaf_name == Some("(idle)") {
             continue;
         }
+        let is_program = leaf_name == Some("(program)");
         let thread = sample.thread as usize;
         if thread >= rows.len() {
             continue;
@@ -634,12 +639,12 @@ pub fn activity(trace: &Trace, start: u64, end: u64, buckets: usize) -> Result<A
         }
         let first = bucket_index(left, start, span, buckets);
         let last = bucket_index(right - 1, start, span, buckets);
-        for (bucket, cell) in rows[thread]
-            .iter_mut()
-            .enumerate()
-            .take(last + 1)
-            .skip(first)
-        {
+        let target_row = if is_program {
+            &mut program_rows[thread]
+        } else {
+            &mut rows[thread]
+        };
+        for (bucket, cell) in target_row.iter_mut().enumerate().take(last + 1).skip(first) {
             let (lo, hi) = bucket_bounds(start, span, buckets, bucket);
             let from = left.max(lo);
             let to = right.min(hi);
@@ -648,7 +653,12 @@ pub fn activity(trace: &Trace, start: u64, end: u64, buckets: usize) -> Result<A
             }
         }
     }
-    Ok(Activity { start, end, rows })
+    Ok(Activity {
+        start,
+        end,
+        rows,
+        program_rows,
+    })
 }
 
 struct BuildNode {
@@ -1025,6 +1035,7 @@ fn from_cpuprofile(value: &Value) -> Result<Trace, Error> {
         .and_then(Value::as_array)
         .ok_or_else(|| Error::invalid("cpuprofile", "nodes is not an array"))?;
     let rebuilt = crate::cpuprofile::is_rebuilt_cpuprofile(root);
+    let default_runtime = v8_default_runtime(nodes);
     let mut parsed: HashMap<u64, CpuNode> = HashMap::new();
     let mut children = Vec::new();
     for node in nodes {
@@ -1033,7 +1044,7 @@ fn from_cpuprofile(value: &Value) -> Result<Trace, Error> {
         let call = node.get("callFrame").ok_or_else(|| {
             Error::invalid("cpuprofile", format!("node {id} is missing callFrame"))
         })?;
-        let (runtime, name) = call_name(call, rebuilt);
+        let (runtime, name) = call_name(call, rebuilt, default_runtime);
         let url = call.get("url").and_then(Value::as_str).unwrap_or("");
         let file = if url.is_empty() {
             None
@@ -1093,30 +1104,36 @@ fn from_cpuprofile(value: &Value) -> Result<Trace, Error> {
         // the same folded stack stored twice, not a clock.
         let folded = aligned && rebuilt;
         if aligned && repeats && !folded {
-            // V8's timeDeltas are microseconds between observations. A repeated
+            // V8's timeDeltas[i] is microseconds elapsed *before* samples[i]
+            // (since startTime for i = 0, or since samples[i - 1]). A repeated
             // node id is a stack seen at more than one time, which folded
             // exports do not retain.
             trace.weight_kind = WeightKind::SampledTime;
             trace.unit = "microseconds".to_string();
-            let mut cursor = 0_u64;
-            let mut adjusted = 0_u64;
-            for (index, sample) in samples.iter().enumerate() {
+            let raw_deltas: Vec<i64> = deltas
+                .map(|values| {
+                    values
+                        .iter()
+                        .map(|v| json_i64(Some(v)).unwrap_or(0))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (spans, timeline_end_us, adjusted) =
+                crate::cpuprofile::v8_sample_spans(root, &raw_deltas);
+            for (index, (sample, span)) in samples.iter().zip(spans.iter()).enumerate() {
                 let id = json_u64(Some(sample)).ok_or_else(|| {
                     Error::invalid("cpuprofile", format!("sample {index} is not an id"))
                 })?;
-                let delta = json_i64(deltas.and_then(|deltas| deltas.get(index))).unwrap_or(0);
-                let micros = if delta > 0 {
-                    u64::try_from(delta).unwrap_or(u64::MAX)
-                } else {
-                    adjusted = adjusted.saturating_add(1);
-                    1
-                };
-                let weight = micros.saturating_mul(1_000);
+                let start = span.start_us.saturating_mul(1_000);
+                let weight = span.weight_us.max(1).saturating_mul(1_000);
                 let frames = cpu_stack(&parsed, &mut ids, &mut trace, id)?;
-                trace.add_sample(thread, &frames, cursor, weight)?;
-                cursor = cursor.saturating_add(weight);
+                trace.add_sample(thread, &frames, start, weight)?;
             }
-            trace.timeline = Some((0, cursor));
+            let end_ns = timeline_end_us.saturating_mul(1_000);
+            trace.timeline = Some((0, end_ns));
+            if end_ns > 0 {
+                trace.wall_ns = Some(end_ns);
+            }
             if adjusted > 0 {
                 trace.notes.push(format!(
                     "{adjusted} non-positive timeDeltas were counted as 1 µs so later samples stayed aligned"
@@ -1272,7 +1289,34 @@ fn sample_ids_repeat(samples: &[Value]) -> bool {
     false
 }
 
-fn call_name(call: &Value, rebuilt: bool) -> (Runtime, String) {
+fn v8_default_runtime(nodes: &[Value]) -> Runtime {
+    let mut saw_browser_url = false;
+    for node in nodes {
+        let url = node
+            .pointer("/callFrame/url")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if url.starts_with("node:") {
+            return Runtime::Node;
+        }
+        if url.starts_with("http://")
+            || url.starts_with("https://")
+            || url.starts_with("chrome://")
+            || url.starts_with("chrome-extension://")
+            || url.starts_with("devtools://")
+            || url.starts_with("edge://")
+        {
+            saw_browser_url = true;
+        }
+    }
+    if saw_browser_url {
+        Runtime::Browser
+    } else {
+        Runtime::Node
+    }
+}
+
+fn call_name(call: &Value, rebuilt: bool, default_runtime: Runtime) -> (Runtime, String) {
     let raw = call
         .get("functionName")
         .and_then(Value::as_str)
@@ -1283,7 +1327,7 @@ fn call_name(call: &Value, rebuilt: bool) -> (Runtime, String) {
         // are not: convert used to drop the runtime, and inventing Node labeled
         // native, Rust, Go, Python, Java, and kernel frames as Node.
         None if rebuilt => (Runtime::Native, raw),
-        None => (Runtime::Node, raw),
+        None => (default_runtime, raw),
     };
     let name = if name.is_empty() {
         "(anonymous)".to_string()
@@ -1799,7 +1843,8 @@ mod tests {
         assert_eq!(bytes, raw.as_bytes());
         let trace = load_trace(&bytes).unwrap();
         assert_eq!(trace.weight_kind, WeightKind::SampledTime);
-        assert_eq!(trace.timeline, Some((0, 2_500_000)));
+        assert_eq!(trace.timeline, Some((0, 3_000_000)));
+        assert_eq!(trace.wall_ns, Some(3_000_000));
         assert_eq!(trace.cpu_ns, None);
         assert_eq!(trace.threads.len(), 1);
         assert_eq!(trace.threads[0].kind, super::TrackKind::Profile);
@@ -2482,12 +2527,49 @@ mod tests {
           "startTime": 1000,
           "endTime": 5000,
           "samples": [4, 2, 3, 4],
-          "timeDeltas": [1000, 1000, 1000, 1000]
+          "timeDeltas": [0, 1000, 1000, 1000]
         }"#;
         let trace = load_trace(raw.as_bytes()).unwrap();
         assert_eq!(trace.timeline, Some((0, 4_000_000)));
         let buckets = activity(&trace, 0, 4_000_000, 4).unwrap();
         assert_eq!(buckets.rows[0], vec![1_000_000, 0, 0, 1_000_000]);
+        assert_eq!(buckets.program_rows[0], vec![0, 0, 1_000_000, 0]);
+    }
+
+    #[test]
+    fn v8_time_deltas_place_initial_gap_before_first_sample() {
+        let raw = r#"{
+          "nodes": [
+            {"id": 1, "callFrame": {"functionName": "(root)", "scriptId": "0", "url": "", "lineNumber": -1, "columnNumber": -1}, "children": [2, 3]},
+            {"id": 2, "callFrame": {"functionName": "(program)", "scriptId": "0", "url": "", "lineNumber": -1, "columnNumber": -1}, "children": []},
+            {"id": 3, "callFrame": {"functionName": "render", "scriptId": "42", "url": "chrome://app/static/app.js", "lineNumber": 0, "columnNumber": 10}, "children": []}
+          ],
+          "startTime": 10000.0,
+          "endTime": 20000.0,
+          "samples": [2, 3, 3],
+          "timeDeltas": [4500, 1500, 2000]
+        }"#;
+        let trace = load_trace(raw.as_bytes()).unwrap();
+        assert_eq!(trace.timeline, Some((0, 10_000_000)));
+        assert_eq!(trace.wall_ns, Some(10_000_000));
+        assert_eq!(frame_named(&trace, "render").runtime, Runtime::Browser);
+        // Total sampled time is 1500 + 2000 + 2000 = 5500 µs (not 10000 µs; the first 4500 µs is pre-sample silence).
+        assert_eq!(trace.total_weight(), 5_500_000);
+        let full = aggregate(&trace, &Query::default());
+        let fn_weight = |name: &str| {
+            full.functions
+                .iter()
+                .find(|row| trace.frames[row.frame as usize].name == name)
+                .unwrap()
+                .self_weight
+        };
+        assert_eq!(fn_weight("(program)"), 1_500_000);
+        assert_eq!(fn_weight("render"), 4_000_000);
+
+        // First 4.0 ms (buckets 0 and 1 of 5 x 2 ms buckets) must be completely empty.
+        let buckets = activity(&trace, 0, 10_000_000, 5).unwrap();
+        assert_eq!(buckets.rows[0], vec![0, 0, 0, 2_000_000, 2_000_000]);
+        assert_eq!(buckets.program_rows[0], vec![0, 0, 1_500_000, 0, 0]);
     }
 
     #[test]
