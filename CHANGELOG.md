@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.14 - 2026-12-02
+
+- Fixed a `cargo-dist` macOS release signing race in `.github/workflows/release.yml` where a later-scheduled macOS `build-local-artifacts` runner (`x86_64-apple-darwin`) fetched an earlier runner's archive (`aarch64-apple-darwin.tar.xz`), re-signed it locally under a wildcard glob, and wrote a mismatched SHA-256 into `dist-manifest.json`, `sha256.sum`, and `anyprof-cli-installer.sh` (breaking `anyprof update` and the shell installer on Apple Silicon in `0.1.13`). Each macOS build job now signs strictly its own `matrix.targets` archive, and the `host` job verifies all `.sha256`, `sha256.sum`, `dist-manifest.json`, and `anyprof-cli-installer.sh` checksums before publishing a GitHub Release.
+
 ## 0.1.13 - 2026-12-02
 
 - Dynamic `dlopen` / `LoadLibraryW` module synchronization and post-`execve` symbol refresh across Linux, macOS, and Windows. Linux (`x86_64` / `aarch64`) now incrementally syncs `/proc/<pid>/maps` during recording and after `sampler.disable()` before draining the final perf ring buffer, registering `.eh_frame` unwind tables and ELF symbols for shared libraries loaded mid-session via `dlopen`, Java `System.load`, or Python C/`PyO3` extension imports (and resetting state if `execve` replaces the address space). Windows `x64` refreshes DbgHelp's module list (`SymRefreshModuleList`) periodically and before final symbolization, and retries pending Python/Java VM attachment on freshly spawned processes.
