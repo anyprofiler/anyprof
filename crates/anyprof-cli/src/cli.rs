@@ -30,19 +30,21 @@ pub enum Command {
     Convert(ConvertArgs),
     /// Open a profile in the built-in viewer (offline, 127.0.0.1 only).
     ///
-    /// Reads `.cpuprofile`, pprof (`.pb.gz`), speedscope JSON, and collapsed
-    /// stacks. Folded profiles show a call tree and flame graph without a
-    /// timeline. A real V8 time series or speedscope event trace can show
-    /// sample activity. The viewer is served from inside this binary and needs
-    /// no network access.
+    /// Reads `.cpuprofile`, Chrome DevTools Performance traces (`Trace-*.json`
+    /// or `.json.gz`), pprof (`.pb.gz`), speedscope JSON, and collapsed stacks.
+    /// Folded profiles show a call tree and flame graph without a timeline.
+    /// Timed profiles (Chrome traces, V8 time series, timed pprof/speedscope)
+    /// also enable sample activity timelines and a chronological Flame Chart.
+    /// The viewer is served from inside this binary and needs no network access.
     #[command(visible_alias = "v")]
     View(ViewArgs),
     /// Compare two profiles and inspect regressions or open a differential flame graph.
     ///
-    /// Accepts any mix of `.cpuprofile`, pprof (`.pb.gz`), speedscope JSON, and
-    /// collapsed stacks. Prints top regressions (`+Δ`) and improvements (`-Δ`),
-    /// optionally writes a `.json`, `.md`, or `.txt` report via `-o`, and serves
-    /// an interactive Differential Flame Graph on `127.0.0.1` with `-w` / `--web`.
+    /// Accepts any mix of `.cpuprofile`, Chrome DevTools Performance traces
+    /// (`.json` / `.json.gz`), pprof (`.pb.gz`), speedscope JSON, and collapsed
+    /// stacks. Prints top regressions (`+Δ`) and improvements (`-Δ`), optionally
+    /// writes a `.json`, `.md`, or `.txt` report via `-o`, and serves an
+    /// interactive Differential Flame Graph on `127.0.0.1` with `-w` / `--web`.
     Diff(DiffArgs),
     /// Sign anyprof with macOS debugger entitlements (`com.apple.security.cs.debugger`) so sampling needs no sudo.
     ///
@@ -214,10 +216,11 @@ pub struct RecordArgs {
 #[command(after_help = "\
 Examples:
   anyprof view cpu.cpuprofile
+  anyprof view Trace-20261209T120237.json.gz
   anyprof v cpu.pb.gz --no-open --port 8123
   anyprof view cpu.collapsed --web-timeout 10m")]
 pub struct ViewArgs {
-    /// Profile to open: `.cpuprofile`, pprof, speedscope JSON, or collapsed stacks.
+    /// Profile to open: `.cpuprofile`, Chrome DevTools trace (`.json`/`.json.gz`), pprof, speedscope JSON, or collapsed stacks.
     #[arg(value_name = "FILE")]
     pub file: PathBuf,
 
@@ -262,14 +265,15 @@ impl ViewerArgs {
 Examples:
   anyprof diff before.pb.gz after.pb.gz
   anyprof diff baseline.cpuprofile current.cpuprofile -w
+  anyprof diff Trace-before.json.gz Trace-after.json.gz -w
   anyprof diff old.collapsed new.collapsed -o diff.md --top 15
   anyprof diff before.json after.json -o diff.json --hide-system")]
 pub struct DiffArgs {
-    /// Baseline ("before") profile: `.cpuprofile`, pprof, speedscope JSON, or collapsed stacks.
+    /// Baseline ("before") profile: `.cpuprofile`, Chrome DevTools trace, pprof, speedscope JSON, or collapsed stacks.
     #[arg(value_name = "BEFORE")]
     pub before: PathBuf,
 
-    /// Comparison ("after") profile: `.cpuprofile`, pprof, speedscope JSON, or collapsed stacks.
+    /// Comparison ("after") profile: `.cpuprofile`, Chrome DevTools trace, pprof, speedscope JSON, or collapsed stacks.
     #[arg(value_name = "AFTER")]
     pub after: PathBuf,
 

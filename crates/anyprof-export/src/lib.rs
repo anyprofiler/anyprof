@@ -10,6 +10,7 @@
 
 #![warn(missing_docs)]
 
+mod chrome_trace;
 mod collapsed;
 mod cpuprofile;
 mod diff;
@@ -29,8 +30,8 @@ pub use diff::{
 };
 pub use error::Error;
 pub use trace::{
-    Activity, Aggregate, FunctionRow, Query, Trace, TrackKind, TreeNode, ViewFrame, ViewThread,
-    WeightKind, activity, aggregate, load_trace,
+    Activity, Aggregate, FlameChart, FlameSpan, FlameTrack, FunctionRow, Query, Trace, TrackKind,
+    TreeNode, ViewFrame, ViewThread, WeightKind, activity, aggregate, flamechart, load_trace,
 };
 
 /// Encode `profile` as `format`.

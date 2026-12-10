@@ -234,8 +234,53 @@ pub struct Activity {
     pub program_rows: Vec<Vec<u64>>,
 }
 
+/// One horizontal span in a chronological flame chart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlameSpan {
+    /// Index into [`Trace::threads`].
+    pub thread: u32,
+    /// Stack depth (`0` is the outermost root frame).
+    pub depth: u32,
+    /// Index into [`Trace::frames`].
+    pub frame: u32,
+    /// Inclusive start tick.
+    pub start: u64,
+    /// Exclusive end tick.
+    pub end: u64,
+    /// Portion of `[start, end)` where this frame was the leaf (self weight).
+    pub self_weight: u64,
+}
+
+/// Per-thread layout metadata for a [`FlameChart`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlameTrack {
+    /// Index into [`Trace::threads`].
+    pub thread: u32,
+    /// Number of vertical stack levels present in this window.
+    pub levels: u32,
+}
+
+/// Chronological flame chart (time-ordered spans) for a queried time window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlameChart {
+    /// Inclusive start tick of the queried window.
+    pub start: u64,
+    /// Exclusive end tick of the queried window.
+    pub end: u64,
+    /// Threads included in the window, in display order.
+    pub tracks: Vec<FlameTrack>,
+    /// Horizontal spans sorted by `(thread, depth, start)`.
+    pub spans: Vec<FlameSpan>,
+    /// `true` if spans were truncated to stay within the requested cap.
+    pub truncated: bool,
+}
+
 impl Trace {
-    fn new(format: &'static str, weight_kind: WeightKind, unit: impl Into<String>) -> Self {
+    pub(crate) fn new(
+        format: &'static str,
+        weight_kind: WeightKind,
+        unit: impl Into<String>,
+    ) -> Self {
         Self {
             format,
             weight_kind,
@@ -276,7 +321,7 @@ impl Trace {
         self.frames.iter().any(|frame| frame.system)
     }
 
-    fn add_thread(&mut self, name: impl Into<String>, kind: TrackKind) -> u32 {
+    pub(crate) fn add_thread(&mut self, name: impl Into<String>, kind: TrackKind) -> u32 {
         let id = self.threads.len() as u32;
         self.threads.push(ViewThread {
             name: name.into(),
@@ -309,7 +354,7 @@ impl Trace {
         id
     }
 
-    fn intern_normalized(&mut self, mut frame: ViewFrame) -> u32 {
+    pub(crate) fn intern_normalized(&mut self, mut frame: ViewFrame) -> u32 {
         if frame.name.is_empty() {
             frame.name = match frame.address {
                 Some(addr) => format!("0x{addr:x}"),
@@ -377,6 +422,46 @@ impl Trace {
         Ok(())
     }
 
+    pub(crate) fn add_or_coalesce_sample(
+        &mut self,
+        thread: u32,
+        frames: &[u32],
+        start: u64,
+        weight: u64,
+    ) -> Result<(), Error> {
+        if weight == 0 || frames.is_empty() {
+            return Ok(());
+        }
+        if frames.len() > MAX_DEPTH {
+            return Err(Error::invalid(
+                "profile",
+                format!("a stack is deeper than {MAX_DEPTH} frames"),
+            ));
+        }
+        let stack = self.intern_stack(frames);
+        if let Some(prev) = self.samples.last_mut()
+            && prev.thread == thread
+            && prev.stack == stack
+            && prev.start.saturating_add(prev.weight) == start
+        {
+            prev.weight = prev.weight.saturating_add(weight);
+            return Ok(());
+        }
+        if self.samples.len() >= MAX_SAMPLES {
+            return Err(Error::invalid(
+                "profile",
+                format!("profile has more than {MAX_SAMPLES} samples"),
+            ));
+        }
+        self.samples.push(Sample {
+            thread,
+            stack,
+            start,
+            weight,
+        });
+        Ok(())
+    }
+
     fn stack(&self, id: u32) -> &[u32] {
         let (start, len) = self.stacks[id as usize];
         let start = start as usize;
@@ -390,7 +475,8 @@ impl Trace {
     }
 }
 
-/// Read a cpuprofile, speedscope, pprof, or collapsed-stack profile.
+/// Read a cpuprofile, speedscope, Chrome performance trace, pprof, or
+/// collapsed-stack profile.
 ///
 /// Gzip is accepted for every format. The format is chosen from the contents.
 pub fn load_trace(bytes: &[u8]) -> Result<Trace, Error> {
@@ -399,6 +485,11 @@ pub fn load_trace(bytes: &[u8]) -> Result<Trace, Error> {
     }
     if bytes.len() > MAX_BYTES {
         return Err(Error::invalid("profile", "profile is larger than 256 MiB"));
+    }
+    if bytes.starts_with(&[0x1f, 0x8b])
+        && let Some(trace) = try_load_gzip_chrome_trace(bytes)?
+    {
+        return Ok(trace);
     }
     let raw = unpack(bytes)?;
     if raw.len() > MAX_BYTES {
@@ -409,7 +500,22 @@ pub fn load_trace(bytes: &[u8]) -> Result<Trace, Error> {
     }
     let body = trim_bom(&raw);
     if looks_like_json(body) {
-        return load_json(body);
+        return match crate::chrome_trace::try_load_slice(body)? {
+            crate::chrome_trace::ChromeLoad::Loaded(trace) => Ok(*trace),
+            crate::chrome_trace::ChromeLoad::NotChromeTrace => load_json(body),
+        };
+    }
+    if crate::chrome_trace::looks_like_json_array(body) {
+        match crate::chrome_trace::try_load_slice(body) {
+            Ok(crate::chrome_trace::ChromeLoad::Loaded(trace)) => return Ok(*trace),
+            Ok(crate::chrome_trace::ChromeLoad::NotChromeTrace) => {}
+            Err(json_err) => {
+                if let Some(trace) = try_collapsed(&raw)? {
+                    return Ok(trace);
+                }
+                return Err(json_err);
+            }
+        }
     }
     if let Some(trace) = try_collapsed(&raw)? {
         return Ok(trace);
@@ -420,6 +526,46 @@ pub fn load_trace(bytes: &[u8]) -> Result<Trace, Error> {
             "profile",
             format!("could not read this file as a CPU profile ({pprof})"),
         )),
+    }
+}
+
+fn try_load_gzip_chrome_trace(bytes: &[u8]) -> Result<Option<Trace>, Error> {
+    let mut peek = [0_u8; 4096];
+    let mut filled = 0;
+    {
+        let mut decoder = flate2::read::GzDecoder::new(bytes);
+        while filled < peek.len() {
+            match std::io::Read::read(&mut decoder, &mut peek[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(err) => {
+                    return Err(Error::invalid("profile", format!("gzip: {err}")));
+                }
+            }
+        }
+    }
+    let sample = &peek[..filled];
+    let has_bom = sample.starts_with(&[0xef, 0xbb, 0xbf]);
+    let trimmed = if has_bom { &sample[3..] } else { sample };
+    let is_obj = looks_like_json(trimmed);
+    let is_arr = !is_obj && crate::chrome_trace::looks_like_json_array(trimmed);
+    if !is_obj && !is_arr {
+        return Ok(None);
+    }
+    let mut decoder = flate2::read::GzDecoder::new(bytes);
+    if has_bom {
+        let mut bom = [0_u8; 3];
+        let _ = std::io::Read::read_exact(&mut decoder, &mut bom);
+    }
+    match crate::chrome_trace::try_load_reader(decoder) {
+        Ok(crate::chrome_trace::ChromeLoad::Loaded(trace)) => Ok(Some(*trace)),
+        Ok(crate::chrome_trace::ChromeLoad::NotChromeTrace) => Ok(None),
+        Err(err) if is_arr => {
+            // Fall through so collapsed files that happen to start with `[]` still work.
+            let _ = err;
+            Ok(None)
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -661,6 +807,195 @@ pub fn activity(trace: &Trace, start: u64, end: u64, buckets: usize) -> Result<A
     })
 }
 
+/// Build a chronological flame chart (time-ordered spans per track) for `query`.
+///
+/// Fails when the profile has no time axis. Adjacent samples sharing the same
+/// prefix merge into continuous horizontal bars. Spans shorter than
+/// `min_duration` are omitted so zoomed-out views stay fast and uncluttered;
+/// if more than `max_spans` remain, the longest spans are kept and
+/// [`FlameChart::truncated`] is set to `true`.
+pub fn flamechart(
+    trace: &Trace,
+    query: &Query,
+    min_duration: u64,
+    max_spans: usize,
+) -> Result<FlameChart, Error> {
+    let (full_start, full_end) = trace
+        .timeline
+        .ok_or_else(|| Error::invalid(trace.format, "this profile has no timeline"))?;
+    let start = query.start.unwrap_or(full_start);
+    let end = query.end.unwrap_or(full_end);
+    let cap = max_spans.clamp(1, 50_000);
+    if end <= start {
+        return Ok(FlameChart {
+            start,
+            end,
+            tracks: Vec::new(),
+            spans: Vec::new(),
+            truncated: false,
+        });
+    }
+
+    let allow = query.threads.as_ref().map(|ids| {
+        ids.iter()
+            .copied()
+            .filter(|id| (*id as usize) < trace.threads.len())
+            .collect::<HashSet<_>>()
+    });
+
+    let mut per_thread: Vec<Vec<(u64, u64, u32)>> = vec![Vec::new(); trace.threads.len()];
+    for sample in &trace.samples {
+        if allow
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(&sample.thread))
+        {
+            continue;
+        }
+        let thread = sample.thread as usize;
+        if thread >= per_thread.len() {
+            continue;
+        }
+        let left = sample.start.max(start);
+        let right = sample.start.saturating_add(sample.weight).min(end);
+        if right <= left {
+            continue;
+        }
+        let stack = trace.stack(sample.stack);
+        if stack
+            .last()
+            .is_some_and(|&leaf| trace.frames[leaf as usize].name == "(idle)")
+        {
+            continue;
+        }
+        per_thread[thread].push((left, right, sample.stack));
+    }
+
+    struct OpenSpan {
+        frame: u32,
+        start: u64,
+        end: u64,
+        self_weight: u64,
+    }
+
+    let mut spans: Vec<FlameSpan> = Vec::new();
+    let mut track_levels: Vec<u32> = vec![0; trace.threads.len()];
+    let mut filtered: Vec<u32> = Vec::new();
+
+    for (thread_idx, mut entries) in per_thread.into_iter().enumerate() {
+        let thread = thread_idx as u32;
+        if allow.as_ref().is_some_and(|ids| !ids.contains(&thread)) {
+            continue;
+        }
+        if entries.is_empty() {
+            continue;
+        }
+        if !entries.windows(2).all(|w| w[0].0 <= w[1].0) {
+            entries.sort_by_key(|&(s, e, _)| (s, e));
+        }
+
+        let mut open: Vec<OpenSpan> = Vec::new();
+        let mut flush_from = |open: &mut Vec<OpenSpan>, from_depth: usize| {
+            for (offset, item) in open.drain(from_depth..).enumerate() {
+                let dur = item.end.saturating_sub(item.start);
+                if dur >= min_duration && dur > 0 {
+                    let depth = (from_depth + offset) as u32;
+                    track_levels[thread_idx] = track_levels[thread_idx].max(depth + 1);
+                    spans.push(FlameSpan {
+                        thread,
+                        depth,
+                        frame: item.frame,
+                        start: item.start,
+                        end: item.end,
+                        self_weight: item.self_weight,
+                    });
+                }
+            }
+        };
+
+        for (left, right, stack_id) in entries {
+            filtered.clear();
+            for &frame in trace.stack(stack_id) {
+                if query.hide_system && trace.frames[frame as usize].system {
+                    continue;
+                }
+                filtered.push(frame);
+            }
+            if filtered.is_empty() {
+                continue;
+            }
+            let mut common = 0;
+            let limit = open.len().min(filtered.len());
+            while common < limit
+                && open[common].frame == filtered[common]
+                && left <= open[common].end
+            {
+                common += 1;
+            }
+            flush_from(&mut open, common);
+            for item in &mut open {
+                if right > item.end {
+                    item.end = right;
+                }
+            }
+            for &frame in &filtered[common..] {
+                open.push(OpenSpan {
+                    frame,
+                    start: left,
+                    end: right,
+                    self_weight: 0,
+                });
+            }
+            if let Some(leaf) = open.last_mut() {
+                leaf.self_weight = leaf.self_weight.saturating_add(right - left);
+            }
+        }
+        flush_from(&mut open, 0);
+    }
+
+    let mut truncated = false;
+    if spans.len() > cap {
+        truncated = true;
+        spans.sort_by(|a, b| {
+            let da = a.end.saturating_sub(a.start);
+            let db = b.end.saturating_sub(b.start);
+            db.cmp(&da)
+                .then_with(|| a.depth.cmp(&b.depth))
+                .then_with(|| a.start.cmp(&b.start))
+        });
+        spans.truncate(cap);
+        track_levels.fill(0);
+        for sp in &spans {
+            let idx = sp.thread as usize;
+            track_levels[idx] = track_levels[idx].max(sp.depth + 1);
+        }
+    }
+
+    spans.sort_by_key(|sp| (sp.thread, sp.depth, sp.start));
+
+    let tracks = (0..trace.threads.len())
+        .filter_map(|idx| {
+            let thread = idx as u32;
+            if allow.as_ref().is_some_and(|ids| !ids.contains(&thread)) {
+                return None;
+            }
+            let levels = track_levels[idx];
+            if levels > 0 {
+                Some(FlameTrack { thread, levels })
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    Ok(FlameChart {
+        start,
+        end,
+        tracks,
+        spans,
+        truncated,
+    })
+}
+
 struct BuildNode {
     frame: u32,
     parent: Option<u32>,
@@ -771,7 +1106,7 @@ fn load_json(bytes: &[u8]) -> Result<Trace, Error> {
     }
     Err(Error::invalid(
         "profile",
-        "JSON is neither a V8 CPU profile nor a speedscope file",
+        "JSON is not a V8 CPU profile, speedscope profile, or Chrome performance trace",
     ))
 }
 
@@ -1723,7 +2058,7 @@ fn json_f64(value: Option<&Value>) -> Option<f64> {
     number.is_finite().then_some(number)
 }
 
-fn brief(err: &impl std::fmt::Display) -> String {
+pub(crate) fn brief(err: &impl std::fmt::Display) -> String {
     let text = err.to_string();
     if text.len() > 240 {
         format!("{}…", &text[..240])
@@ -2668,5 +3003,134 @@ mod tests {
                 "{format:?}"
             );
         }
+    }
+
+    #[test]
+    fn flamechart_merges_adjacent_prefixes_clips_filters_and_rejects_folded() {
+        let mut trace = super::Trace::new("chrome-trace", WeightKind::SampledTime, "microseconds");
+        let t0 = trace.add_thread("Main".to_string(), super::TrackKind::Thread);
+        let t1 = trace.add_thread("Worker".to_string(), super::TrackKind::Thread);
+        let root = trace.intern_normalized(super::ViewFrame {
+            name: "RunTask".to_string(),
+            file: None,
+            line: None,
+            column: None,
+            runtime: Runtime::Browser,
+            module: Some("System".to_string()),
+            address: None,
+            system: false,
+        });
+        let a = trace.intern_normalized(super::ViewFrame {
+            name: "alpha".to_string(),
+            file: None,
+            line: None,
+            column: None,
+            runtime: Runtime::Browser,
+            module: Some("Scripting".to_string()),
+            address: None,
+            system: false,
+        });
+        let b = trace.intern_normalized(super::ViewFrame {
+            name: "beta".to_string(),
+            file: None,
+            line: None,
+            column: None,
+            runtime: Runtime::Browser,
+            module: Some("Scripting".to_string()),
+            address: None,
+            system: false,
+        });
+        let sys = trace.intern_normalized(super::ViewFrame {
+            name: "kernel_sys".to_string(),
+            file: None,
+            line: None,
+            column: None,
+            runtime: Runtime::Kernel,
+            module: None,
+            address: None,
+            system: true,
+        });
+        trace.timeline = Some((0, 30_000_000));
+        // Contiguous on t0: [0..10ms] RunTask->alpha, [10..20ms] RunTask->beta, [20..30ms] RunTask->sys
+        trace
+            .add_or_coalesce_sample(t0, &[root, a], 0, 10_000_000)
+            .unwrap();
+        trace
+            .add_or_coalesce_sample(t0, &[root, b], 10_000_000, 10_000_000)
+            .unwrap();
+        trace
+            .add_or_coalesce_sample(t0, &[root, sys], 20_000_000, 10_000_000)
+            .unwrap();
+        // Separate track t1: [5..15ms] beta
+        trace
+            .add_or_coalesce_sample(t1, &[b], 5_000_000, 10_000_000)
+            .unwrap();
+
+        // Full chart: RunTask on t0 merges into one continuous [0..30ms] span!
+        let full = super::flamechart(&trace, &Query::default(), 0, 100).unwrap();
+        assert_eq!(full.start, 0);
+        assert_eq!(full.end, 30_000_000);
+        assert_eq!(full.tracks.len(), 2);
+        assert!(!full.truncated);
+        let root_spans: Vec<_> = full
+            .spans
+            .iter()
+            .filter(|s| s.thread == t0 && s.depth == 0)
+            .collect();
+        assert_eq!(root_spans.len(), 1);
+        assert_eq!((root_spans[0].start, root_spans[0].end), (0, 30_000_000));
+        assert_eq!(root_spans[0].self_weight, 0);
+
+        // Clip to [5..15ms] and filter to thread t0 only.
+        let clipped = super::flamechart(
+            &trace,
+            &Query {
+                start: Some(5_000_000),
+                end: Some(15_000_000),
+                threads: Some(vec![t0]),
+                ..Query::default()
+            },
+            0,
+            100,
+        )
+        .unwrap();
+        assert_eq!(clipped.tracks.len(), 1);
+        assert_eq!(clipped.tracks[0].thread, t0);
+        assert_eq!(clipped.spans.len(), 3); // RunTask [5..15], alpha [5..10], beta [10..15]
+        assert!(
+            clipped
+                .spans
+                .iter()
+                .all(|s| s.start >= 5_000_000 && s.end <= 15_000_000)
+        );
+
+        // hide_system removes kernel_sys while keeping RunTask self_weight on [20..30ms].
+        let no_sys = super::flamechart(
+            &trace,
+            &Query {
+                hide_system: true,
+                threads: Some(vec![t0]),
+                ..Query::default()
+            },
+            0,
+            100,
+        )
+        .unwrap();
+        assert!(no_sys.spans.iter().all(|s| s.frame != sys));
+        let root_no_sys = no_sys.spans.iter().find(|s| s.frame == root).unwrap();
+        assert_eq!(root_no_sys.self_weight, 10_000_000);
+
+        // min_duration drops shorter spans and max_spans truncates cleanly.
+        let filtered = super::flamechart(&trace, &Query::default(), 15_000_000, 100).unwrap();
+        assert_eq!(filtered.spans.len(), 1);
+        assert_eq!(filtered.spans[0].frame, root);
+
+        let capped = super::flamechart(&trace, &Query::default(), 0, 2).unwrap();
+        assert!(capped.truncated);
+        assert_eq!(capped.spans.len(), 2);
+
+        // Folded (non-timed) traces return an error.
+        let folded = load_trace(b"main;leaf 5\n").unwrap();
+        assert!(super::flamechart(&folded, &Query::default(), 0, 100).is_err());
     }
 }
