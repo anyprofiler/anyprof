@@ -901,6 +901,58 @@ mark {
   cursor: pointer;
 }
 
+.flamechart-ruler {
+  flex: 0 0 18px;
+  position: relative;
+  background: var(--bar);
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
+  overflow: hidden;
+  user-select: none;
+}
+
+.flamechart-ruler span.ruler-tick {
+  position: absolute;
+  top: 2px;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+#flamechart {
+  display: block;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.cat-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.cat-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cat-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  display: inline-block;
+  flex: 0 0 auto;
+}
+
 .tip {
   position: fixed;
   z-index: 10;

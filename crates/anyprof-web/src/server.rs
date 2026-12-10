@@ -341,6 +341,18 @@ impl Routes {
                     Reply::json_error(422, "differential profiles do not have a timeline")
                 }
             },
+            Some("flamechart") => match &self.mode {
+                RouteMode::Single { trace, .. } => match trace {
+                    Ok(trace) => match query::flamechart_json(trace, query) {
+                        Ok(body) => Reply::json(200, &body),
+                        Err(message) => Reply::json_error(422, &message),
+                    },
+                    Err(message) => Reply::json_error(422, message),
+                },
+                RouteMode::Diff { .. } => {
+                    Reply::json_error(422, "differential profiles do not have a flame chart")
+                }
+            },
             Some("source") => match &self.mode {
                 RouteMode::Single { trace, .. } => match trace {
                     Ok(trace) => match query::source_json(trace, query) {
@@ -947,5 +959,76 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flamechart_endpoint_serves_chrome_trace_and_rejects_folded_and_diff() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let chrome_json = serde_json::json!({
+            "metadata": { "source": "DevTools" },
+            "traceEvents": [
+                {"pid": 1, "tid": 1, "ts": 0, "ph": "M", "cat": "__metadata", "name": "thread_name", "args": {"name": "CrRendererMain"}},
+                {"pid": 1, "tid": 1, "ts": 1000, "dur": 5000, "ph": "X", "cat": "devtools.timeline", "name": "RunTask", "args": {}},
+                {"pid": 1, "tid": 1, "ts": 2000, "dur": 2000, "ph": "X", "cat": "devtools.timeline", "name": "Layout", "args": {}},
+                {"pid": 1, "tid": 1, "ts": 1000, "ph": "P", "cat": "disabled-by-default-v8.cpu_profiler", "name": "Profile", "id": "0x1", "args": {"data": {"startTime": 1000}}},
+                {"pid": 1, "tid": 1, "ts": 6000, "ph": "P", "cat": "disabled-by-default-v8.cpu_profiler", "name": "ProfileChunk", "id": "0x1", "args": {
+                    "data": {
+                        "cpuProfile": {
+                            "nodes": [
+                                {"id": 1, "callFrame": {"functionName": "(root)", "scriptId": 0}},
+                                {"id": 2, "parent": 1, "callFrame": {"functionName": "runWorker", "scriptId": 1, "url": "blob:null/1234", "lineNumber": 0, "columnNumber": 0}}
+                            ],
+                            "samples": [2, 2]
+                        },
+                        "timeDeltas": [500, 3000]
+                    }
+                }}
+            ]
+        })
+        .to_string();
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(chrome_json.as_bytes()).unwrap();
+        let gz = enc.finish().unwrap();
+
+        let routes = Routes::new(Token::from_hex(TOKEN), "Trace-20261209T120237.json.gz", gz);
+        let sess = get(&routes, &format!("/t/{TOKEN}/session"));
+        assert_eq!(sess.status, 200);
+        let sess_val: serde_json::Value = serde_json::from_slice(sess.body.as_ref()).unwrap();
+        assert_eq!(sess_val["format"], "chrome-trace");
+        assert!(sess_val["timeline"].is_object());
+
+        let fc = get(&routes, &format!("/t/{TOKEN}/flamechart?maxSpans=1000"));
+        assert_eq!(fc.status, 200);
+        let fc_val: serde_json::Value = serde_json::from_slice(fc.body.as_ref()).unwrap();
+        assert_eq!(fc_val["truncated"], false);
+        assert_eq!(fc_val["tracks"].as_array().unwrap().len(), 1);
+        assert!(!fc_val["spans"].as_array().unwrap().is_empty());
+
+        // blob: virtual URLs must be rejected cleanly by /source.
+        let frames = sess_val["frames"].as_array().unwrap();
+        let blob_id = frames
+            .iter()
+            .position(|f| f["name"].as_str() == Some("runWorker"))
+            .unwrap();
+        let src = get(&routes, &format!("/t/{TOKEN}/source?frame={blob_id}"));
+        assert_eq!(src.status, 200);
+        let src_val: serde_json::Value = serde_json::from_slice(src.body.as_ref()).unwrap();
+        assert_eq!(src_val["available"], false);
+
+        // Folded profile has no timeline -> 422.
+        let folded = Routes::new(Token::from_hex(TOKEN), "a.collapsed", b"a;b 5\n".to_vec());
+        assert_eq!(get(&folded, &format!("/t/{TOKEN}/flamechart")).status, 422);
+
+        // Diff mode -> 422.
+        let diff = Routes::new_diff(
+            Token::from_hex(TOKEN),
+            "before.collapsed",
+            b"a;b 5\n".to_vec(),
+            "after.collapsed",
+            b"a;b 8\n".to_vec(),
+        );
+        assert_eq!(get(&diff, &format!("/t/{TOKEN}/flamechart")).status, 422);
     }
 }

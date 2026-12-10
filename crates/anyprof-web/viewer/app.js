@@ -33,6 +33,31 @@ const FLAME_DARK = {
   meta: [[68, 84, 112], [60, 76, 104]],
 };
 
+const CHROME_CAT_LIGHT = {
+  Scripting: [[238, 188, 104], [232, 174, 88], [242, 198, 122], [224, 164, 78]],
+  Rendering: [[184, 156, 228], [172, 142, 220], [196, 170, 234], [160, 130, 212]],
+  Painting: [[120, 200, 152], [104, 188, 138], [136, 210, 166], [94, 176, 126]],
+  Loading: [[122, 180, 232], [106, 168, 224], [138, 192, 238], [94, 156, 214]],
+  GC: [[234, 146, 138], [224, 130, 122], [240, 160, 152], [214, 118, 110]],
+  "User Timing": [[112, 200, 198], [96, 188, 186], [128, 210, 208], [86, 176, 174]],
+  GPU: [[134, 186, 214], [120, 174, 204], [148, 196, 222], [108, 162, 194]],
+  System: [[176, 186, 204], [164, 176, 196]],
+};
+
+const CHROME_CAT_DARK = {
+  Scripting: [[166, 116, 38], [152, 104, 32], [178, 126, 46], [140, 94, 28]],
+  Rendering: [[112, 84, 172], [98, 72, 160], [124, 96, 184], [88, 62, 148]],
+  Painting: [[44, 128, 80], [36, 116, 70], [54, 140, 90], [30, 104, 62]],
+  Loading: [[44, 106, 166], [36, 94, 154], [54, 118, 178], [30, 84, 142]],
+  GC: [[164, 72, 66], [150, 62, 56], [176, 82, 76], [138, 54, 48]],
+  "User Timing": [[36, 128, 126], [30, 116, 114], [46, 140, 138], [26, 104, 102]],
+  GPU: [[48, 112, 148], [40, 100, 136], [58, 124, 160], [34, 90, 124]],
+  System: [[72, 86, 112], [62, 76, 102]],
+};
+
+const TRACK_HEADER_H = 20;
+const TRACK_GAP_H = 6;
+
 const state = {
   session: null,
   tree: null,
@@ -58,7 +83,12 @@ const state = {
   selection: null,
   generation: 0,
   sourceGen: 0,
+  flameChartGen: 0,
   timeline: null,
+  flameChart: null,
+  flameChartRects: [],
+  flameChartDrag: null,
+  selectedSpanKey: null,
   flameHeight: null,
   multiRuntime: false,
   brushTimer: null,
@@ -98,13 +128,32 @@ function catIcon(frame) {
   let cls = "cat-user";
   let pathD = "M7 3a2.1 2.1 0 1 1 0 4.2A2.1 2.1 0 0 1 7 3zm-3.8 8.3c0-1.9 1.7-3.1 3.8-3.1s3.8 1.2 3.8 3.1v.5H3.2v-.5z";
   let title = rt;
-  if (rt === "kernel") {
+  const gearD = "M6.1 2h1.8l.3 1.4.9.4 1.2-.8 1.3 1.3-.8 1.2.4.9L12.6 6.7v1.8l-1.4.3-.4.9.8 1.2-1.3 1.3-1.2-.8-.9.4-.3 1.4H6.1l-.3-1.4-.9-.4-1.2.8-1.3-1.3.8-1.2-.4-.9-1.4-.3V6.7l1.4-.3.4-.9-.8-1.2L3.7 3l1.2.8.9-.4.3-1.4zM7 5.2a2.4 2.4 0 1 0 0 4.8 2.4 2.4 0 0 0 0-4.8z";
+  if (state.session && state.session.format === "chrome-trace" && frame.module) {
+    const cat = frame.module;
+    title = cat;
+    if (cat === "Scripting") {
+      cls = "cat-js";
+    } else if (cat === "Rendering") {
+      cls = "cat-java";
+    } else if (cat === "Painting" || cat === "User Timing") {
+      cls = "cat-python";
+    } else if (cat === "Loading" || cat === "GPU") {
+      cls = "cat-go";
+    } else if (cat === "GC") {
+      cls = "cat-kernel";
+      pathD = gearD;
+    } else if (cat === "System") {
+      cls = "cat-system";
+      pathD = gearD;
+    }
+  } else if (rt === "kernel") {
     cls = "cat-kernel";
     pathD = "M2 4.4L7 2l5 2.4v1H2v-1zm1.1 1.9h1.4v4H3.1v-4zm3.2 0h1.4v4H6.3v-4zm3.2 0h1.4v4H9.5v-4zM2 11.1h10v1.2H2v-1.2z";
     title = "kernel";
   } else if (frame.system || frame.name === "(idle)" || frame.name === "(program)") {
     cls = "cat-system";
-    pathD = "M6.1 2h1.8l.3 1.4.9.4 1.2-.8 1.3 1.3-.8 1.2.4.9L12.6 6.7v1.8l-1.4.3-.4.9.8 1.2-1.3 1.3-1.2-.8-.9.4-.3 1.4H6.1l-.3-1.4-.9-.4-1.2.8-1.3-1.3.8-1.2-.4-.9-1.4-.3V6.7l1.4-.3.4-.9-.8-1.2L3.7 3l1.2.8.9-.4.3-1.4zM7 5.2a2.4 2.4 0 1 0 0 4.8 2.4 2.4 0 0 0 0-4.8z";
+    pathD = gearD;
     title = frame.system ? (rt + " (system library)") : "runtime";
   } else if (rt === "python") {
     cls = "cat-python";
@@ -310,6 +359,10 @@ function applyTheme(theme) {
     button.setAttribute("aria-pressed", button.dataset.theme === theme ? "true" : "false");
   }
   if (state.pane === "flame") drawFlame();
+  if (state.pane === "flamechart") {
+    updateFlameChartLegend();
+    drawFlameChart();
+  }
   if (state.session && state.session.timeline) drawTimeline();
 }
 
@@ -330,6 +383,10 @@ function initTheme() {
     media.addEventListener("change", () => {
       if (document.documentElement.dataset.theme === "system") {
         if (state.pane === "flame") drawFlame();
+        if (state.pane === "flamechart") {
+          updateFlameChartLegend();
+          drawFlameChart();
+        }
         if (state.session && state.session.timeline) drawTimeline();
       }
     });
@@ -1206,8 +1263,14 @@ async function refreshTree() {
 
   if (isDiff()) renderDiffOverview();
   updateRangeControls();
-  renderPane();
-  renderInspector();
+  if (state.pane === "flamechart") {
+    renderFlameChart(true);
+    renderInspector();
+    await refreshFlameChart();
+  } else {
+    renderPane();
+    renderInspector();
+  }
   document.documentElement.dataset.ready = "1";
 }
 
@@ -1347,6 +1410,7 @@ function matchingIds() {
 
 function renderPane() {
   if (state.pane === "flame") renderFlame();
+  else if (state.pane === "flamechart") renderFlameChart();
   else if (state.pane === "functions") renderFunctions();
   else if (state.pane === "source") renderSource();
   else renderTree();
@@ -1489,7 +1553,8 @@ function setSort(key) {
     state.sortKey = key;
     state.sortDir = (key === "name" || key === "loc") ? 1 : -1;
   }
-  renderPane();
+  if (state.pane === "flamechart") renderFlameChart(true);
+  else renderPane();
 }
 
 function diffRefTotal() {
@@ -1614,7 +1679,7 @@ function treeRow(node) {
     twist.addEventListener("click", (event) => {
       event.stopPropagation();
       setNodeExpanded(node.id, !state.expanded.has(node.id));
-      if (state.pane === "flame") {
+      if (state.pane === "flame" || state.pane === "flamechart") {
         const host = document.querySelector(".flame-tree");
         if (host) renderTree(host);
       } else {
@@ -1679,12 +1744,14 @@ function treeRow(node) {
 function selectNode(node) {
   state.selectedNode = node.id;
   state.selectedFrame = node.frame;
+  state.selectedSpanKey = null;
   for (const row of document.querySelectorAll(".row, .fn-row, .inspector li")) {
     const selected = row.dataset.node === String(node.id) || (!row.dataset.node && row.dataset.frame === String(node.frame));
     row.setAttribute("aria-selected", selected ? "true" : "false");
   }
   renderInspector();
   if (state.pane === "flame") drawFlame();
+  if (state.pane === "flamechart") drawFlameChart();
 }
 
 function focusNodeInTree(node) {
@@ -2020,6 +2087,12 @@ function updateFlameView() {
     renderTree();
     return;
   }
+  if (state.pane === "flamechart") {
+    drawFlameChart();
+    const treeHost = document.querySelector(".flame-tree");
+    if (treeHost) renderTree(treeHost, state.selectedNode);
+    return;
+  }
   const bar = $("flame-zoom-bar");
   if (bar) renderFlameZoomBar(bar);
   drawFlame();
@@ -2096,7 +2169,8 @@ function bindFlameSplitter(splitter, band) {
       state.flameHeight = next;
       band.style.height = next + "px";
       band.style.maxHeight = next + "px";
-      drawFlame();
+      if (state.pane === "flamechart") drawFlameChart();
+      else drawFlame();
     };
     const stop = () => {
       window.removeEventListener("pointermove", move);
@@ -2105,6 +2179,557 @@ function bindFlameSplitter(splitter, band) {
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", stop);
   });
+}
+
+function flameChartLegendItems(dark) {
+  const pal = dark ? CHROME_CAT_DARK : CHROME_CAT_LIGHT;
+  return [
+    { label: "Scripting", rgb: pal.Scripting[0] },
+    { label: "Rendering", rgb: pal.Rendering[0] },
+    { label: "Painting", rgb: pal.Painting[0] },
+    { label: "Loading", rgb: pal.Loading[0] },
+    { label: "GC", rgb: pal.GC[0] },
+    { label: "System", rgb: pal.System[0] },
+  ];
+}
+
+function updateFlameChartLegend() {
+  const legend = $("flamechart-legend");
+  if (!legend) return;
+  clear(legend);
+  if (!state.session || state.session.format !== "chrome-trace") return;
+  const dark = isDark();
+  for (const item of flameChartLegendItems(dark)) {
+    const wrap = el("span", "cat-legend-item");
+    const dot = el("span", "cat-dot");
+    dot.style.background = "rgb(" + item.rgb[0] + "," + item.rgb[1] + "," + item.rgb[2] + ")";
+    wrap.append(dot, el("span", null, item.label));
+    legend.append(wrap);
+  }
+}
+
+function renderFlameChartBar(bar) {
+  clear(bar);
+  const full = state.session && state.session.timeline;
+  const zoomed = Boolean(
+    full && (state.selection || (state.view && (state.view.start !== full.start || state.view.end !== full.end)))
+  );
+  const hint = el(
+    "span",
+    "muted",
+    "Chronological Flame Chart  ·  Drag to zoom range  ·  Ctrl/Alt+Wheel zooms  ·  Click to inspect"
+  );
+  bar.append(hint);
+  if (state.flameChart && state.flameChart.truncated) {
+    bar.append(el("span", "rt-badge", "Zoom in for finer spans"));
+  }
+  const legend = el("div", "cat-legend");
+  legend.id = "flamechart-legend";
+  bar.append(legend);
+  updateFlameChartLegend();
+  if (zoomed) {
+    const reset = el("button", "mini", "Reset zoom");
+    reset.type = "button";
+    reset.dataset.testid = "flamechart-reset";
+    reset.addEventListener("click", clearTimeFilter);
+    bar.append(reset);
+  }
+}
+
+function renderFlameChart(skipFetch) {
+  const pane = $("pane");
+  if (!state.session || !state.session.timeline || isDiff()) {
+    clear(pane);
+    pane.append(el("div", "empty", "Flame Chart requires a profile with sample timestamps."));
+    return;
+  }
+  const existingCanvas = $("flamechart");
+  if (skipFetch && existingCanvas && state.flameChart) {
+    const bar = $("flamechart-bar");
+    if (bar) renderFlameChartBar(bar);
+    drawFlameChart();
+    const treeHost = document.querySelector(".flame-tree");
+    if (treeHost) renderTree(treeHost, state.selectedNode);
+    return;
+  }
+
+  clear(pane);
+  const column = el("div", "flame-column");
+
+  const bar = el("div", "flame-bar");
+  bar.id = "flamechart-bar";
+  bar.dataset.testid = "flamechart-bar";
+  renderFlameChartBar(bar);
+
+  const ruler = el("div", "flamechart-ruler");
+  ruler.id = "flamechart-ruler";
+  ruler.dataset.testid = "flamechart-ruler";
+
+  const band = el("div", "flame-band");
+  band.id = "flame-band";
+  if (state.flameHeight != null) {
+    band.style.height = state.flameHeight + "px";
+    band.style.maxHeight = state.flameHeight + "px";
+  }
+  const host = el("div", "flame-host");
+  const canvas = document.createElement("canvas");
+  canvas.id = "flamechart";
+  canvas.dataset.testid = "flamechart";
+  host.append(canvas);
+  const tip = el("div", "tip");
+  tip.id = "flamechart-tip";
+  tip.hidden = true;
+  host.append(tip);
+  band.append(host);
+
+  const splitter = el("div", "splitter splitter-y");
+  splitter.id = "split-flame";
+  splitter.dataset.testid = "split-flame";
+  splitter.setAttribute("role", "separator");
+  splitter.setAttribute("aria-orientation", "horizontal");
+  splitter.setAttribute("aria-label", "Resize flame chart");
+  bindFlameSplitter(splitter, band);
+
+  const tree = el("div", "flame-tree");
+  column.append(bar, ruler, band, splitter, tree);
+  pane.append(column);
+
+  bindFlameChartInteractions(canvas, host);
+  if (state.tree) renderTree(tree, state.selectedNode);
+  if (!skipFetch) refreshFlameChart();
+  else drawFlameChart();
+}
+
+async function refreshFlameChart() {
+  if (!state.session || !state.session.timeline || isDiff()) return;
+  const bounds = currentBounds();
+  if (!bounds) return;
+  const gen = ++state.flameChartGen;
+  const host = $("flame-band") || $("pane") || document.body;
+  const plotWidth = Math.max(1, host.clientWidth || 800);
+  const spanNs = Math.max(1, Number(bounds.end) - Number(bounds.start));
+  const minDur = Math.max(0, Math.floor(spanNs / Math.max(1, plotWidth * 2)));
+  const params = new URLSearchParams();
+  params.set("start", String(bounds.start));
+  params.set("end", String(bounds.end));
+  params.set("minDur", String(minDur));
+  params.set("maxSpans", "20000");
+  if (state.hideSystem) params.set("hideSystem", "1");
+  if (state.tracks && state.session.threads.length > 1) {
+    params.set("threads", [...state.tracks].join(","));
+  }
+  let body;
+  try {
+    const response = await fetch("flamechart?" + params.toString());
+    body = await response.json();
+    if (gen !== state.flameChartGen || state.pane !== "flamechart") return;
+    if (!response.ok) {
+      state.flameChart = null;
+      return;
+    }
+  } catch (_) {
+    if (gen !== state.flameChartGen) return;
+    return;
+  }
+  state.flameChart = body;
+  const bar = $("flamechart-bar");
+  if (bar) renderFlameChartBar(bar);
+  drawFlameChart();
+}
+
+function paintFlameChartRuler(data, width) {
+  const ruler = $("flamechart-ruler");
+  if (!ruler) return;
+  clear(ruler);
+  const start = Number(data.start);
+  const end = Number(data.end);
+  const span = Math.max(1, end - start);
+  const ticks = Math.max(4, Math.min(8, Math.floor(width / 130)));
+  const unit = timeScale(start, end);
+  for (let i = 0; i <= ticks; i += 1) {
+    const tick = el("span", "ruler-tick", formatTick(start + (span * i) / ticks, unit));
+    tick.style.left = (width * i) / ticks + "px";
+    if (i === 0) tick.style.transform = "translateX(2px)";
+    else if (i === ticks) tick.style.transform = "translateX(calc(-100% - 2px))";
+    ruler.append(tick);
+  }
+}
+
+function drawFlameChart() {
+  const canvas = $("flamechart");
+  const data = state.flameChart;
+  if (!canvas || !data) return;
+  const host = canvas.parentElement;
+  const width = Math.max(1, host.clientWidth);
+  paintFlameChartRuler(data, width);
+
+  const tracks = data.tracks || [];
+  const spans = data.spans || [];
+  const start = Number(data.start);
+  const end = Number(data.end);
+  const span = Math.max(1, end - start);
+  const dark = isDark();
+  const rowH = FLAME_ROW;
+  const showTrackHeaders = tracks.length > 1 || (state.session && state.session.format === "chrome-trace");
+  const headerH = showTrackHeaders ? TRACK_HEADER_H : 0;
+
+  const trackLayout = new Map();
+  let yCursor = 0;
+  for (let i = 0; i < tracks.length; i += 1) {
+    const tr = tracks[i];
+    const levels = Math.min(FLAME_LEVELS, Math.max(1, Number(tr.levels || 1)));
+    trackLayout.set(tr.thread, { y: yCursor, levels, headerH });
+    yCursor += headerH + levels * rowH + TRACK_GAP_H;
+  }
+  const height = Math.max(rowH * 3, yCursor);
+  const ratio = window.devicePixelRatio || 1;
+  canvas.width = Math.floor(width * ratio);
+  canvas.height = Math.floor(height * ratio);
+  canvas.style.width = width + "px";
+  canvas.style.height = height + "px";
+
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+
+  const barBg = cssColor("--bar", dark ? "#232326" : "#f5f5f7");
+  const lineColor = cssColor("--line", dark ? "#3c3c41" : "#d2d2d7");
+  const textColor = dark ? "#f5f5f7" : "#18181b";
+  const mutedColor = cssColor("--muted", dark ? "#b8b8bf" : "#5c5c63");
+  const selectBg = cssColor("--select", dark ? "#0a84ff" : "#0a5fd4");
+
+  if (!tracks.length || !spans.length) {
+    ctx.fillStyle = mutedColor;
+    ctx.font = "12px -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif";
+    ctx.fillText("No active spans in this time range.", 12, 24);
+    state.flameChartRects = [];
+    return;
+  }
+
+  // Subtle vertical grid lines aligned with ruler ticks.
+  const ticks = Math.max(4, Math.min(8, Math.floor(width / 130)));
+  ctx.strokeStyle = dark ? "rgba(255,255,255,0.05)" : "rgba(0,0,0,0.05)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let i = 1; i < ticks; i += 1) {
+    const gx = Math.round((width * i) / ticks) + 0.5;
+    ctx.moveTo(gx, 0);
+    ctx.lineTo(gx, height);
+  }
+  ctx.stroke();
+
+  if (showTrackHeaders) {
+    for (const tr of tracks) {
+      const info = trackLayout.get(tr.thread);
+      if (!info) continue;
+      const threadMeta = (state.session.threads || [])[tr.thread];
+      const label = threadMeta ? threadMeta.name : ("Thread " + tr.thread);
+      ctx.fillStyle = barBg;
+      ctx.fillRect(0, info.y, width, info.headerH);
+      ctx.strokeStyle = lineColor;
+      ctx.beginPath();
+      ctx.moveTo(0, info.y + info.headerH - 0.5);
+      ctx.lineTo(width, info.y + info.headerH - 0.5);
+      if (info.y > 0) {
+        ctx.moveTo(0, info.y + 0.5);
+        ctx.lineTo(width, info.y + 0.5);
+      }
+      ctx.stroke();
+      ctx.fillStyle = textColor;
+      ctx.font = "600 11px -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif";
+      ctx.fillText(label, 8, info.y + 14);
+    }
+  }
+
+  const rects = [];
+  ctx.font = "11px -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif";
+  for (let i = 0; i < spans.length; i += 1) {
+    const sp = spans[i];
+    const thread = sp[0];
+    const depth = sp[1];
+    if (depth >= FLAME_LEVELS) continue;
+    const frameId = sp[2];
+    const s = Number(sp[3]);
+    const e = Number(sp[4]);
+    const selfW = Number(sp[5] || 0);
+    const info = trackLayout.get(thread);
+    if (!info) continue;
+
+    const x0 = ((s - start) / span) * width;
+    const x1 = ((e - start) / span) * width;
+    const pixel = x1 - x0;
+    if (pixel < 0.4) continue;
+    const y = info.y + info.headerH + depth * rowH;
+    const barH = Math.max(8, rowH - 1);
+    const frame = frameOf(frameId);
+    const color = flameColor(frame, dark);
+    const key = thread + ":" + depth + ":" + s + ":" + e;
+    const isExactSpan = state.selectedSpanKey != null && state.selectedSpanKey === key;
+    const isSelectedFrame = state.selectedSpanKey == null && state.selectedFrame === frameId;
+    const matched = state.query ? frameMatches(frameId) : true;
+
+    const rect = {
+      thread,
+      depth,
+      frame: frameId,
+      start: s,
+      end: e,
+      self: selfW,
+      key,
+      x: x0,
+      y,
+      w: Math.max(1, pixel),
+      h: barH,
+    };
+    rects.push(rect);
+
+    ctx.save();
+    if (state.query && !matched) ctx.globalAlpha = 0.28;
+    const barX = x0 + 0.5;
+    const barY = y + 0.5;
+    const barW = Math.max(0.75, pixel - 1);
+    ctx.fillStyle = isExactSpan
+      ? selectBg
+      : "rgb(" + color[0] + "," + color[1] + "," + color[2] + ")";
+    ctx.fillRect(barX, barY, barW, barH);
+
+    if ((isSelectedFrame || (state.query && matched)) && barW >= 2) {
+      ctx.strokeStyle = isSelectedFrame ? selectBg : (dark ? "#ffd15c" : "#18181b");
+      ctx.lineWidth = isSelectedFrame ? 1.5 : 1;
+      ctx.strokeRect(barX + 0.5, barY + 0.5, Math.max(0, barW - 1), Math.max(0, barH - 1));
+    }
+
+    if (pixel > 28) {
+      ctx.fillStyle = isExactSpan ? "#ffffff" : textColor;
+      ctx.beginPath();
+      ctx.rect(x0 + 2, y, Math.max(0, pixel - 4), barH);
+      ctx.clip();
+      let caption = frame.name;
+      if (pixel > 110) caption += " (" + formatNs(e - s) + ")";
+      ctx.fillText(caption, x0 + 4, y + Math.min(barH - 4, 13));
+    }
+    ctx.restore();
+  }
+  state.flameChartRects = rects;
+
+  // Live horizontal drag zoom overlay.
+  if (state.flameChartDrag) {
+    const dx0 = ((state.flameChartDrag.start - start) / span) * width;
+    const dx1 = ((state.flameChartDrag.end - start) / span) * width;
+    const left = Math.max(0, Math.min(dx0, dx1));
+    const right = Math.min(width, Math.max(dx0, dx1));
+    ctx.save();
+    ctx.fillStyle = dark ? "rgba(10, 132, 255, 0.22)" : "rgba(10, 95, 212, 0.14)";
+    ctx.fillRect(left, 0, Math.max(1, right - left), height);
+    ctx.strokeStyle = selectBg;
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.moveTo(left + 0.5, 0);
+    ctx.lineTo(left + 0.5, height);
+    ctx.moveTo(right - 0.5, 0);
+    ctx.lineTo(right - 0.5, height);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function hitFlameChart(event) {
+  const canvas = $("flamechart");
+  if (!canvas) return null;
+  const rect = canvas.getBoundingClientRect();
+  const x = event.clientX - rect.left;
+  const y = event.clientY - rect.top;
+  const list = state.flameChartRects || [];
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const item = list[i];
+    if (x >= item.x && x < item.x + item.w && y >= item.y && y < item.y + item.h) {
+      return item;
+    }
+  }
+  return null;
+}
+
+function bindFlameChartInteractions(canvas, host) {
+  let dragging = false;
+  let moved = false;
+  let downX = 0;
+  let originTick = 0;
+
+  const tickAt = (event) => {
+    const data = state.flameChart;
+    if (!data) return 0;
+    const rect = canvas.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / Math.max(1, rect.width)));
+    const span = Math.max(1, Number(data.end) - Number(data.start));
+    return Math.round(Number(data.start) + ratio * span);
+  };
+
+  canvas.addEventListener("pointerdown", (event) => {
+    if (event.button != null && event.button !== 0) return;
+    if (!state.flameChart) return;
+    dragging = true;
+    moved = false;
+    downX = event.clientX;
+    originTick = tickAt(event);
+    state.flameChartDrag = null;
+    try {
+      canvas.setPointerCapture(event.pointerId);
+    } catch (_) {
+      /* optional */
+    }
+  });
+
+  canvas.addEventListener("pointermove", (event) => {
+    const tip = host.querySelector(".tip");
+    if (dragging) {
+      if (Math.abs(event.clientX - downX) >= 4) moved = true;
+      if (moved) {
+        const nextTick = tickAt(event);
+        const s = Math.min(originTick, nextTick);
+        const e = Math.max(originTick, nextTick);
+        if (e > s) {
+          state.flameChartDrag = { start: s, end: e };
+          drawFlameChart();
+          if (tip) {
+            tip.hidden = false;
+            tip.textContent = formatRange(s, e) + "  ·  " + formatNs(e - s);
+            tip.style.left = Math.min(event.clientX + 12, window.innerWidth - 360) + "px";
+            tip.style.top = event.clientY + 14 + "px";
+          }
+        }
+      }
+      return;
+    }
+
+    const hit = hitFlameChart(event);
+    if (!hit) {
+      if (tip) tip.hidden = true;
+      return;
+    }
+    const frame = frameOf(hit.frame);
+    const loc = formatLocationShort(frame);
+    const dur = hit.end - hit.start;
+    const parts = [frame.name];
+    if (loc) parts.push(loc);
+    parts.push(formatNs(dur));
+    if (hit.self > 0 && hit.self < dur) parts.push("self " + formatNs(hit.self));
+    parts.push("@ " + formatNs(hit.start));
+    if (tip) {
+      tip.hidden = false;
+      tip.textContent = parts.join("  ·  ");
+      tip.style.left = Math.min(event.clientX + 12, window.innerWidth - 480) + "px";
+      tip.style.top = event.clientY + 14 + "px";
+    }
+  });
+
+  canvas.addEventListener("pointerleave", () => {
+    const tip = host.querySelector(".tip");
+    if (tip && !dragging) tip.hidden = true;
+  });
+
+  const finish = (event) => {
+    if (!dragging) return;
+    dragging = false;
+    const tip = host.querySelector(".tip");
+    if (tip) tip.hidden = true;
+    const drag = state.flameChartDrag;
+    state.flameChartDrag = null;
+    if (moved && drag && drag.end > drag.start) {
+      state.view = { start: drag.start, end: drag.end };
+      state.selection = null;
+      refreshTimeline();
+      refreshTree();
+      return;
+    }
+    if (!moved && event) {
+      const hit = hitFlameChart(event);
+      if (hit) {
+        state.selectedFrame = hit.frame;
+        state.selectedSpanKey = hit.key;
+        let best = null;
+        if (state.tree && state.tree.nodes) {
+          for (const node of state.tree.nodes) {
+            if (node.frame === hit.frame && (!best || node.weight > best.weight)) best = node;
+          }
+        }
+        if (best) {
+          focusNodeInTree(best);
+        } else {
+          state.selectedNode = null;
+          renderInspector();
+        }
+        drawFlameChart();
+      }
+    } else {
+      drawFlameChart();
+    }
+  };
+
+  canvas.addEventListener("pointerup", finish);
+  canvas.addEventListener("pointercancel", () => {
+    dragging = false;
+    moved = false;
+    state.flameChartDrag = null;
+    drawFlameChart();
+  });
+
+  canvas.addEventListener("dblclick", (event) => {
+    const hit = hitFlameChart(event);
+    if (!hit || !state.session || !state.session.timeline) return;
+    const frame = frameOf(hit.frame);
+    if (frame.file) {
+      openSourceForFrame(hit.frame, state.selectedNode);
+      return;
+    }
+    const full = state.session.timeline;
+    const dur = Math.max(1, hit.end - hit.start);
+    const pad = Math.round(dur * 0.08);
+    const s = Math.max(full.start, hit.start - pad);
+    const e = Math.min(full.end, hit.end + pad);
+    if (e > s) {
+      state.view = { start: s, end: e };
+      state.selection = null;
+      refreshTimeline();
+      refreshTree();
+    }
+  });
+
+  canvas.addEventListener("wheel", (event) => {
+    if (!state.session || !state.session.timeline || !state.flameChart) return;
+    const full = state.session.timeline;
+    const fullSpan = Math.max(1, full.end - full.start);
+    const bounds = currentBounds();
+    if (!bounds) return;
+    const curSpan = Math.max(1, bounds.end - bounds.start);
+
+    if (event.ctrlKey || event.metaKey || event.altKey) {
+      event.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const anchor = Math.min(1, Math.max(0, (event.clientX - rect.left) / Math.max(1, rect.width)));
+      const factor = Math.exp(event.deltaY * 0.0025);
+      const nextSpan = Math.max(1_000, Math.min(fullSpan, Math.round(curSpan * factor)));
+      const center = bounds.start + anchor * curSpan;
+      let nextStart = Math.round(center - anchor * nextSpan);
+      nextStart = Math.max(full.start, Math.min(full.end - nextSpan, nextStart));
+      state.view = { start: nextStart, end: nextStart + nextSpan };
+      state.selection = null;
+      refreshTimeline();
+      scheduleBrushRefresh();
+    } else if (event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
+      if (curSpan >= fullSpan) return;
+      event.preventDefault();
+      const delta = event.deltaX || event.deltaY;
+      const shift = Math.round((delta / Math.max(1, canvas.clientWidth)) * curSpan);
+      let nextStart = bounds.start + shift;
+      nextStart = Math.max(full.start, Math.min(full.end - curSpan, nextStart));
+      if (nextStart !== bounds.start) {
+        state.view = { start: nextStart, end: nextStart + curSpan };
+        state.selection = null;
+        refreshTimeline();
+        scheduleBrushRefresh();
+      }
+    }
+  }, { passive: false });
 }
 
 function flameMetric(node) {
@@ -2217,6 +2842,19 @@ function flameLayout(rowH, pixelWidth) {
 }
 
 function flameColor(frame, dark) {
+  if (state.session && state.session.format === "chrome-trace") {
+    const catTable = dark ? CHROME_CAT_DARK : CHROME_CAT_LIGHT;
+    if (frame.module && catTable[frame.module]) {
+      const bucket = catTable[frame.module];
+      return bucket[hash(frame.name) % bucket.length];
+    }
+    if (frame.name === "(idle)" || frame.name === "(program)") {
+      return catTable.System[0];
+    }
+    if (frame.runtime === "browser" || frame.runtime === "node") {
+      return catTable.Scripting[hash(frame.name) % catTable.Scripting.length];
+    }
+  }
   const table = dark ? FLAME_DARK : FLAME_LIGHT;
   const isMeta = frame.name === "(idle)" || frame.name === "(program)";
   const bucket = isMeta
@@ -2509,13 +3147,15 @@ function renderInspector() {
       item.setAttribute("aria-selected", isSelected ? "true" : "false");
       item.addEventListener("click", () => {
         state.selectedFrame = entry.frameId;
+        state.selectedSpanKey = null;
         if (entry.nodeId != null) {
           state.selectedNode = entry.nodeId;
         } else {
           const node = state.tree.nodes.find((candidate) => candidate.frame === entry.frameId);
           state.selectedNode = node ? node.id : null;
         }
-        renderPane();
+        if (state.pane === "flamechart") renderFlameChart(true);
+        else renderPane();
         renderInspector();
       });
       heavy.append(item);
@@ -2553,7 +3193,10 @@ function renderInspector() {
     }
     detail.append(dd);
   }
-  if (frame.module) addDetail(detail, "Module", frame.module);
+  if (frame.module) {
+    const modLabel = state.session && state.session.format === "chrome-trace" ? "Category" : "Module";
+    addDetail(detail, modLabel, frame.module);
+  }
   if (frame.address) addDetail(detail, "Address", frame.address);
   addDetail(detail, "System library", frame.system ? "yes" : "no");
   const preferFunctionTotals = state.pane === "functions" || state.pane === "source";
@@ -2610,7 +3253,8 @@ function onKey(event) {
     if (state.query) {
       state.query = "";
       $("search").value = "";
-      renderPane();
+      if (state.pane === "flamechart") renderFlameChart(true);
+      else renderPane();
     } else if ((state.pane === "flame" || state.pane === "tree") && state.zoomNode != null) {
       state.zoomNode = null;
       updateFlameView();
@@ -2641,7 +3285,7 @@ function onKey(event) {
       return;
     }
   }
-  if (state.pane !== "tree" && state.pane !== "flame") return;
+  if (state.pane !== "tree" && state.pane !== "flame" && state.pane !== "flamechart") return;
   const flat = state.flat;
   const index = flat.findIndex((node) => node.id === state.selectedNode);
   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -2653,7 +3297,7 @@ function onKey(event) {
       selectNode(flat[next]);
       const row = document.querySelector('.row[data-node="' + flat[next].id + '"]');
       if (row) row.scrollIntoView({ block: "nearest" });
-      else if (state.pane === "flame") {
+      else if (state.pane === "flame" || state.pane === "flamechart") {
         const host = document.querySelector(".flame-tree");
         if (host) renderTree(host);
       } else {
@@ -2665,7 +3309,7 @@ function onKey(event) {
     const node = flat[index];
     if ((state.byParent.get(node.id) || []).length && !state.expanded.has(node.id)) {
       setNodeExpanded(node.id, true);
-      if (state.pane === "flame") {
+      if (state.pane === "flame" || state.pane === "flamechart") {
         const host = document.querySelector(".flame-tree");
         if (host) renderTree(host);
       } else {
@@ -2677,7 +3321,7 @@ function onKey(event) {
     const node = flat[index];
     if (state.expanded.has(node.id)) {
       setNodeExpanded(node.id, false);
-      if (state.pane === "flame") {
+      if (state.pane === "flame" || state.pane === "flamechart") {
         const host = document.querySelector(".flame-tree");
         if (host) renderTree(host);
       } else {
@@ -2713,6 +3357,7 @@ function bindSplitter(splitter, axis) {
         inspector.style.width = next + "px";
       }
       if (state.pane === "flame") drawFlame();
+      if (state.pane === "flamechart") drawFlameChart();
       if (state.session && state.session.timeline) drawTimeline();
     };
     const stop = () => {
@@ -2732,7 +3377,8 @@ async function main() {
   }
   $("search").addEventListener("input", () => {
     state.query = $("search").value.trim();
-    renderPane();
+    if (state.pane === "flamechart") renderFlameChart(true);
+    else renderPane();
   });
   $("invert").addEventListener("click", () => {
     state.invert = !state.invert;
@@ -2755,6 +3401,7 @@ async function main() {
   });
   window.addEventListener("resize", () => {
     if (state.pane === "flame") drawFlame();
+    if (state.pane === "flamechart") drawFlameChart();
     if (state.session && state.session.timeline) drawTimeline();
   });
   bindSplitter($("split-overview"), "y");
@@ -2772,6 +3419,10 @@ async function main() {
     return;
   }
   state.session = session;
+  const fcTab = $("tab-flamechart");
+  if (fcTab) {
+    fcTab.hidden = !(session.timeline && !isDiff());
+  }
   if (isDiff()) {
     state.sortKey = "delta";
     state.sortDir = -1;
@@ -2782,6 +3433,12 @@ async function main() {
     }
     const heavyBy = document.querySelector(".heavy-by");
     if (heavyBy) heavyBy.textContent = "by |Δ Weight|";
+  } else if (session.format === "chrome-trace" && session.timeline) {
+    state.pane = "flamechart";
+    state.previousPane = "flamechart";
+    for (const button of document.querySelectorAll(".tabs button")) {
+      button.setAttribute("aria-selected", button.dataset.pane === "flamechart" ? "true" : "false");
+    }
   }
   const userRuntimes = new Set();
   for (const frame of session.frames || []) {

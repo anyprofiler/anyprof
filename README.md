@@ -26,8 +26,8 @@
 - **7 runtimes, one CLI**: Node.js, Browser tabs (Chrome / Chromium / Edge), C/C++, Rust, Go (1.18–1.26+), Python (CPython 3.11–3.14), and Java (HotSpot JDK 17 / 21 / 25).
 - **Cross-language mixed stacks**: Stitches C/C++ and `PyO3` Rust extensions onto `[python]` stacks, JNI / Panama FFM native frames onto `[java]` stacks, and `-k` `[kernel]` callchains onto user frames.
 - **Zero-`sudo` daily workflow**: Native sampling without root on Windows `x64`, Linux (`x86_64` & `aarch64`), and macOS (via `anyprof setup` debugger entitlements or Apple Instruments `xctrace`).
-- **Apple Instruments-grade offline viewer**: `anyprof view` / `anyprof rec -w` serves an interactive Call Tree, Flame Graph, Functions table, `[t0, t1]` timeline brush, and `file:line` Source view on `127.0.0.1` — uploading nothing anywhere.
-- **Differential Flame Graphs**: `anyprof diff <BEFORE> <AFTER> -w` pinpoints latency regressions (`+Δ` red) and optimizations (`-Δ` blue) across any mix of `pprof`, Speedscope, `.cpuprofile`, and `.collapsed` files.
+- **Apple Instruments-grade offline viewer**: `anyprof view` / `anyprof rec -w` serves an interactive Call Tree, Flame Graph, chronological Flame Chart, Functions table, `[t0, t1]` timeline brush, and `file:line` Source view on `127.0.0.1` — uploading nothing anywhere.
+- **Differential Flame Graphs**: `anyprof diff <BEFORE> <AFTER> -w` pinpoints latency regressions (`+Δ` red) and optimizations (`-Δ` blue) across any mix of Chrome DevTools Performance traces (`Trace-*.json` / `.json.gz`), `pprof`, Speedscope, `.cpuprofile`, and `.collapsed` files.
 
 ---
 
@@ -75,8 +75,9 @@ anyprof rec -b xctrace -p 1234 -d 10s            # explicit 1,000 Hz Instruments
 # Browser tab (start Chrome/Edge with --remote-debugging-port=9222)
 anyprof rec -B -t example.com -d 10s -o page.cpuprofile
 
-# Inspect any .cpuprofile, .pb.gz, .speedscope.json, or .collapsed file offline
+# Inspect any Chrome DevTools trace, .cpuprofile, .pb.gz, .speedscope.json, or .collapsed file offline
 anyprof view profile.pb.gz
+anyprof view Trace-20261209T120237.json.gz
 anyprof view cpu.speedscope.json --no-open --port 8123
 
 # Compare before/after captures in a Differential Flame Graph or Markdown report
@@ -166,8 +167,8 @@ When `--backend` is omitted, auto-detection checks `node` → `rust` → `go` �
 | `--port <PORT>` | Bind `127.0.0.1:<PORT>` (defaults to an OS-assigned free port). |
 | `--web-timeout <DURATION>` | Automatically stop the local server after `<DURATION>` (e.g. `10m`). |
 
-- **Supported inputs**: `.cpuprofile`, `pprof` (`.pb.gz` or raw protobuf), Speedscope JSON, and `.collapsed` stacks (plain or gzip-compressed, up to 256 MiB / 8,192 stack depth).
-- **Honest timelines**: Time-series tracks are rendered only when the file contains real sample timestamps/intervals — never fabricated from folded counts — with interactive `[t0, t1]` range drag-brushing to isolate latency spikes.
+- **Supported inputs**: Chrome DevTools Performance traces (`Trace-*.json` or `.json.gz`, merging V8 `Profile`/`ProfileChunk` samples with Blink timeline events, up to 1 GiB streamed), `.cpuprofile`, `pprof` (`.pb.gz` or raw protobuf), Speedscope JSON, and `.collapsed` stacks (plain or gzip-compressed, up to 256 MiB / 8,192 stack depth).
+- **Honest timelines & chronological Flame Chart**: Time-series tracks and the multi-thread **Flame Chart** tab are enabled only when the file contains real sample timestamps/intervals — never fabricated from folded counts — with interactive `[t0, t1]` range drag-brushing and Chrome DevTools category colors (`Scripting`, `Rendering`, `Painting`, `Loading`, `GC`, `System`).
 - **Security**: Binds `127.0.0.1` only, gates every route behind a 128-bit random `/t/<token>/` prefix compared in constant time, serves only source files explicitly referenced by the loaded profile, renders symbol names strictly via `textContent` / Canvas, and enforces a strict `Content-Security-Policy` (no `eval`, no remote origins).
 
 ### `anyprof diff`

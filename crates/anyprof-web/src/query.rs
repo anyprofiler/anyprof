@@ -2,7 +2,9 @@
 //! Profile text is encoded by `serde_json`, then the page assigns it with
 //! `textContent`.
 
-use anyprof_export::{DiffQuery, DiffTrace, Query, Trace, activity, aggregate, diff_aggregate};
+use anyprof_export::{
+    DiffQuery, DiffTrace, Query, Trace, activity, aggregate, diff_aggregate, flamechart,
+};
 use serde_json::{Value, json};
 
 pub(crate) fn session_json(name: &str, trace: &Trace) -> Vec<u8> {
@@ -462,6 +464,8 @@ fn resolve_local_source_path(raw: &str) -> Result<std::path::PathBuf, &'static s
     if trimmed.starts_with('<')
         || trimmed.starts_with("node:")
         || trimmed.starts_with("wasm:")
+        || trimmed.starts_with("blob:")
+        || trimmed.starts_with("data:")
         || trimmed.starts_with("internal/")
     {
         return Err("Runtime-internal or virtual module has no local source file on disk.");
@@ -559,6 +563,52 @@ pub(crate) fn timeline_json(trace: &Trace, query: &str) -> Result<Vec<u8>, Strin
         "end": activity.end,
         "rows": activity.rows,
         "programRows": activity.program_rows,
+    })))
+}
+
+pub(crate) fn flamechart_json(trace: &Trace, query: &str) -> Result<Vec<u8>, String> {
+    if trace.timeline.is_none() {
+        return Err(trace
+            .timeline_disabled
+            .clone()
+            .unwrap_or_else(|| "this profile has no timeline".to_string()));
+    }
+    let filter = parse_query(query)?;
+    let params = Params::parse(query)?;
+    let min_duration = params.u64("minDur")?.unwrap_or(0);
+    let max_spans = params.usize("maxSpans")?.unwrap_or(20_000);
+    let chart =
+        flamechart(trace, &filter, min_duration, max_spans).map_err(|err| err.to_string())?;
+    let spans: Vec<Value> = chart
+        .spans
+        .iter()
+        .map(|sp| {
+            json!([
+                sp.thread,
+                sp.depth,
+                sp.frame,
+                sp.start,
+                sp.end,
+                sp.self_weight,
+            ])
+        })
+        .collect();
+    let tracks: Vec<Value> = chart
+        .tracks
+        .iter()
+        .map(|t| {
+            json!({
+                "thread": t.thread,
+                "levels": t.levels,
+            })
+        })
+        .collect();
+    Ok(to_bytes(&json!({
+        "start": chart.start,
+        "end": chart.end,
+        "tracks": tracks,
+        "spans": spans,
+        "truncated": chart.truncated,
     })))
 }
 

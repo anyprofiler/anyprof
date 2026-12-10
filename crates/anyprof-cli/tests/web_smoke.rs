@@ -81,6 +81,9 @@ fn viewer_renders_profiles_in_headless_chrome() {
     let deep = dir.join("deep-zoom.speedscope.json");
     std::fs::write(&deep, deep_zoom_fixture(&deep_src)).unwrap();
     cases.push((deep, "deep_zoom"));
+    let chrome_trace = dir.join("Trace-20261209T120237.json.gz");
+    std::fs::write(&chrome_trace, chrome_trace_fixture_gz()).unwrap();
+    cases.push((chrome_trace, "chrome_trace"));
     let broken = dir.join("broken.cpuprofile");
     std::fs::write(&broken, b"{").unwrap();
     cases.push((broken, "broken"));
@@ -234,6 +237,29 @@ fn check_one(cdp: &mut Cdp, path: &Path, kind: &str, keep: &Path) {
             assert!(
                 text.contains("deep_app.py:1") && text.contains("deep_app.py:2"),
                 "{name}: source file and line were not shown in call tree:\n{text}"
+            );
+        }
+        "chrome_trace" => {
+            assert!(
+                lower.contains("sample activity"),
+                "{name}: chrome trace had no sample activity:\n{text}"
+            );
+            assert!(!lower.contains("no timeline"), "{name}:\n{text}");
+            assert!(
+                !lower.contains("cpu usage"),
+                "{name}: sample activity was labeled as CPU usage:\n{text}"
+            );
+            assert!(
+                text.contains("Main") && text.contains("Worker"),
+                "{name}: Main and Worker tracks were not listed:\n{text}"
+            );
+            assert!(
+                text.contains("RunTask")
+                    && text.contains("EvaluateScript")
+                    && text.contains("computeHeavy")
+                    && text.contains("Layout")
+                    && text.contains("Paint"),
+                "{name}: expected DevTools events and JS frames were not shown:\n{text}"
             );
         }
         "broken" => assert!(
@@ -391,6 +417,9 @@ fn check_one(cdp: &mut Cdp, path: &Path, kind: &str, keep: &Path) {
     }
     if kind == "studio" {
         assert_studio_chart(cdp, session, &name);
+    }
+    if kind == "chrome_trace" {
+        assert_chrome_trace_flamechart(cdp, session, &name, keep);
     }
     let shot = cdp.call(
         session,
@@ -956,11 +985,18 @@ fn save_timeout_diagnostics(
 /// Compact rows no longer stretch to fill the page, so the page-band check
 /// would call a real graph blank. The canvas is only as tall as its rows.
 fn canvas_colored_ratio(cdp: &mut Cdp, session: Option<&str>) -> f64 {
+    canvas_colored_ratio_for(cdp, session, "[data-testid=flame]")
+}
+
+fn canvas_colored_ratio_for(cdp: &mut Cdp, session: Option<&str>, selector: &str) -> f64 {
+    let expr = format!(
+        "(function(){{ const canvas = document.querySelector({selector:?}); if (!canvas || !canvas.width || !canvas.height) return 0; const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data; let colored = 0, total = 0; for (let i = 0; i < data.length; i += 16) {{ const max = Math.max(data[i], data[i+1], data[i+2]); const min = Math.min(data[i], data[i+1], data[i+2]); total++; if (data[i+3] > 0 && max - min > 24) colored++; }} return total ? colored / total : 0; }})()"
+    );
     let value = cdp.call(
         session,
         "Runtime.evaluate",
         json!({
-            "expression": "(function(){ const canvas = document.querySelector('[data-testid=flame]'); if (!canvas || !canvas.width || !canvas.height) return 0; const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data; let colored = 0, total = 0; for (let i = 0; i < data.length; i += 16) { const max = Math.max(data[i], data[i+1], data[i+2]); const min = Math.min(data[i], data[i+1], data[i+2]); total++; if (data[i+3] > 0 && max - min > 24) colored++; } return total ? colored / total : 0; })()",
+            "expression": expr,
             "returnByValue": true,
         }),
     );
@@ -968,6 +1004,188 @@ fn canvas_colored_ratio(cdp: &mut Cdp, session: Option<&str>) -> f64 {
         .pointer("/result/value")
         .and_then(Value::as_f64)
         .unwrap_or(0.0)
+}
+
+fn assert_chrome_trace_flamechart(cdp: &mut Cdp, session: Option<&str>, name: &str, keep: &Path) {
+    assert!(
+        wait_for(
+            cdp,
+            session,
+            "document.querySelector('[data-testid=tab-flamechart]') && document.querySelector('[data-testid=tab-flamechart]').getAttribute('aria-selected') === 'true' && !!document.querySelector('[data-testid=flamechart]') && document.querySelector('[data-testid=flamechart]').width > 0"
+        ),
+        "{name}: chrome trace did not open on Flame Chart tab"
+    );
+    let legend_ok = wait_for(
+        cdp,
+        session,
+        "document.querySelector('#flamechart-legend') && document.querySelector('#flamechart-legend').textContent.includes('Scripting') && document.querySelector('#flamechart-legend').textContent.includes('Rendering') && document.querySelector('#flamechart-legend').textContent.includes('Painting')",
+    );
+    assert!(legend_ok, "{name}: Flame Chart category legend missing");
+
+    std::thread::sleep(Duration::from_millis(200));
+    let fc_light = canvas_colored_ratio_for(cdp, session, "[data-testid=flamechart]");
+    assert!(
+        fc_light >= 0.08,
+        "{name}: Flame Chart canvas was almost empty ({:.1}% colored pixels)",
+        fc_light * 100.0
+    );
+    let shot = cdp.call(
+        session,
+        "Page.captureScreenshot",
+        json!({ "format": "png" }),
+    );
+    std::fs::write(
+        keep.join(format!("{name}.flamechart.png")),
+        base64_decode(shot["data"].as_str().unwrap()),
+    )
+    .unwrap();
+
+    // Drag across the late interval [80%, 97%] where Paint lives and early Layout does not.
+    drag_timeline(cdp, session);
+    assert!(
+        wait_for(
+            cdp,
+            session,
+            "document.body.innerText.includes('Paint') && !document.body.innerText.includes('Layout') && !!document.querySelector('[data-testid=flamechart-reset]')"
+        ),
+        "{name}: brushing the late interval did not isolate Paint and show flamechart-reset"
+    );
+    cdp.call(
+        session,
+        "Runtime.evaluate",
+        json!({
+            "expression": "document.querySelector('[data-testid=flamechart-reset]').click()",
+            "returnByValue": true,
+        }),
+    );
+    assert!(
+        wait_for(
+            cdp,
+            session,
+            "document.body.innerText.includes('Layout') && document.body.innerText.includes('Paint')"
+        ),
+        "{name}: flamechart-reset did not restore full trace"
+    );
+
+    // Verify Dark theme on Flame Chart, then switch back to Light before common tab-flame checks.
+    cdp.call(
+        session,
+        "Runtime.evaluate",
+        json!({
+            "expression": "document.querySelector('[data-testid=theme-dark]').click()",
+            "returnByValue": true,
+        }),
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    let fc_dark = canvas_colored_ratio_for(cdp, session, "[data-testid=flamechart]");
+    assert!(
+        fc_dark >= 0.08,
+        "{name}: dark Flame Chart canvas was almost empty ({:.1}% colored pixels)",
+        fc_dark * 100.0
+    );
+    let dark_shot = cdp.call(
+        session,
+        "Page.captureScreenshot",
+        json!({ "format": "png" }),
+    );
+    std::fs::write(
+        keep.join(format!("{name}.flamechart-dark.png")),
+        base64_decode(dark_shot["data"].as_str().unwrap()),
+    )
+    .unwrap();
+    cdp.call(
+        session,
+        "Runtime.evaluate",
+        json!({
+            "expression": "document.querySelector('[data-testid=theme-light]').click()",
+            "returnByValue": true,
+        }),
+    );
+}
+
+fn chrome_trace_fixture_gz() -> Vec<u8> {
+    let events = vec![
+        json!({"pid": 100, "tid": 1, "ts": 0, "ph": "M", "cat": "__metadata", "name": "process_name", "args": {"name": "Renderer"}}),
+        json!({"pid": 100, "tid": 1, "ts": 0, "ph": "M", "cat": "__metadata", "name": "thread_name", "args": {"name": "CrRendererMain"}}),
+        json!({"pid": 100, "tid": 2, "ts": 0, "ph": "M", "cat": "__metadata", "name": "thread_name", "args": {"name": "DedicatedWorker thread"}}),
+        json!({"pid": 100, "tid": 3, "ts": 0, "ph": "M", "cat": "__metadata", "name": "thread_name", "args": {"name": "v8:ProfEvntProc"}}),
+        json!({"pid": 100, "tid": 1, "ts": 100_000, "ph": "I", "cat": "disabled-by-default-devtools.timeline", "name": "TracingStartedInBrowser", "args": {}}),
+        json!({"pid": 100, "tid": 1, "ts": 100_000, "dur": 140_000, "ph": "X", "cat": "disabled-by-default-devtools.timeline", "name": "RunTask", "args": {}}),
+        json!({"pid": 100, "tid": 1, "ts": 102_000, "dur": 135_000, "ph": "X", "cat": "devtools.timeline", "name": "EvaluateScript", "args": {"data": {"url": "https://example.test/app.js", "lineNumber": 1, "columnNumber": 1}}}),
+        json!({"pid": 100, "tid": 1, "ts": 115_000, "dur": 25_000, "ph": "X", "cat": "devtools.timeline", "name": "Layout", "args": {}}),
+        json!({"pid": 100, "tid": 1, "ts": 245_000, "dur": 55_000, "ph": "X", "cat": "disabled-by-default-devtools.timeline", "name": "RunTask", "args": {}}),
+        json!({"pid": 100, "tid": 1, "ts": 250_000, "dur": 45_000, "ph": "X", "cat": "devtools.timeline", "name": "Paint", "args": {}}),
+        json!({"pid": 100, "tid": 1, "ts": 100_000, "ph": "P", "cat": "disabled-by-default-v8.cpu_profiler", "name": "Profile", "id": "0x1", "args": {"data": {"startTime": 100_000}}}),
+        json!({"pid": 100, "tid": 3, "ts": 240_000, "ph": "P", "cat": "disabled-by-default-v8.cpu_profiler", "name": "ProfileChunk", "id": "0x1", "args": {
+            "data": {
+                "cpuProfile": {
+                    "nodes": [
+                        {"id": 1, "callFrame": {"functionName": "(root)", "scriptId": 0}},
+                        {"id": 2, "parent": 1, "callFrame": {"functionName": "renderApp", "scriptId": 5, "url": "https://example.test/app.js", "lineNumber": 0, "columnNumber": 0}},
+                        {"id": 3, "parent": 2, "callFrame": {"functionName": "computeHeavy", "scriptId": 5, "url": "https://example.test/app.js", "lineNumber": 10, "columnNumber": 0}},
+                        {"id": 4, "parent": 3, "callFrame": {"functionName": "innerFib", "scriptId": 5, "url": "https://example.test/app.js", "lineNumber": 20, "columnNumber": 0}}
+                    ],
+                    "samples": [2, 2, 3, 4, 4, 4, 4, 3]
+                },
+                "timeDeltas": [5_000, 20_000, 20_000, 20_000, 20_000, 20_000, 20_000, 10_000]
+            }
+        }}),
+        json!({"pid": 100, "tid": 3, "ts": 242_000, "ph": "P", "cat": "disabled-by-default-v8.cpu_profiler", "name": "ProfileChunk", "id": "0x1", "args": {"data": {"endTime": 237_000}}}),
+        json!({"pid": 100, "tid": 2, "ts": 140_000, "ph": "P", "cat": "disabled-by-default-v8.cpu_profiler", "name": "Profile", "id": "0x2", "args": {"data": {"startTime": 140_000}}}),
+        json!({"pid": 100, "tid": 2, "ts": 295_000, "ph": "P", "cat": "disabled-by-default-v8.cpu_profiler", "name": "ProfileChunk", "id": "0x2", "args": {
+            "data": {
+                "cpuProfile": {
+                    "nodes": [
+                        {"id": 1, "callFrame": {"functionName": "(root)", "scriptId": 0}},
+                        {"id": 2, "parent": 1, "callFrame": {"functionName": "workerSpin", "scriptId": 9, "url": "blob:null/worker", "lineNumber": 1, "columnNumber": 0}}
+                    ],
+                    "samples": [2, 2, 2, 2]
+                },
+                "timeDeltas": [10_000, 40_000, 50_000, 40_000]
+            }
+        }}),
+        json!({"pid": 100, "tid": 2, "ts": 298_000, "ph": "P", "cat": "disabled-by-default-v8.cpu_profiler", "name": "ProfileChunk", "id": "0x2", "args": {"data": {"endTime": 295_000}}}),
+    ];
+    let payload = json!({
+        "metadata": { "source": "DevTools", "startTime": "2026-12-09T12:02:37.000Z" },
+        "traceEvents": events
+    })
+    .to_string();
+    gzip_stored(payload.as_bytes())
+}
+
+/// Minimal RFC 1952 gzip encoder using uncompressed DEFLATE stored blocks so
+/// `web_smoke` can generate real `.json.gz` fixtures without extra dev-deps.
+fn gzip_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 32);
+    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
+    if data.is_empty() {
+        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+    } else {
+        let mut chunks = data.chunks(65_535).peekable();
+        while let Some(chunk) = chunks.next() {
+            let bfinal = u8::from(chunks.peek().is_none());
+            let len = chunk.len() as u16;
+            out.push(bfinal);
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+    }
+    let mut crc = 0xffff_ffff_u32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    out.extend_from_slice(&(!crc).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
 }
 
 fn synthetic_workers() -> String {
