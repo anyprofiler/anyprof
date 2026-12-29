@@ -668,6 +668,12 @@ pub(crate) fn parse_time_profile_xml(
         let Some(bt_idx) = arena
             .child_resolved(row, "backtrace")
             .or_else(|| arena.child_resolved(row, "stack"))
+            // Xcode 26.6 wraps the backtrace and a numeric tag in one column.
+            // Both the wrapper and its backtrace may be references.
+            .or_else(|| {
+                let tagged = arena.child_resolved(row, "tagged-backtrace")?;
+                arena.child_resolved(&arena.nodes[tagged], "backtrace")
+            })
         else {
             continue;
         };
@@ -1303,6 +1309,23 @@ mod tests {
         assert!(result.ends_with("denied"));
         assert!(!result.contains("timed out"));
         assert!(result.len() < 4300);
+    }
+
+    #[test]
+    fn tagged_backtrace_resolves_references_at_both_levels() {
+        let xml = r#"<trace-query-result>
+            <row><tagged-backtrace id="1"><backtrace id="2">
+              <frame name="burn_xctrace"/>
+            </backtrace><uint64>0</uint64></tagged-backtrace></row>
+            <row><tagged-backtrace ref="1"/></row>
+            <row><tagged-backtrace><backtrace ref="2"/><uint64>1</uint64></tagged-backtrace></row>
+        </trace-query-result>"#;
+        let (stacks, samples) =
+            parse_time_profile_xml(xml, 42, LanguageUnwind::Auto, MachCpu::Arm64).unwrap();
+        assert_eq!(stacks.len(), 1);
+        assert_eq!(stacks[0].frames[0].name, "burn_xctrace");
+        assert_eq!(stacks[0].weight, 3);
+        assert_eq!(samples.len(), 3);
     }
 
     #[test]
