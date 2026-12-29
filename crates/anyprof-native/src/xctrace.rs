@@ -205,8 +205,6 @@ fn record_impl(
     backend_name: &'static str,
     mut signal_ready: impl FnMut(Result<(), Error>),
 ) -> Result<Profile, Error> {
-    use std::os::unix::process::CommandExt as _;
-
     if let Err(message) = policy::reject_self_sample(target.pid, std::process::id()) {
         let err = Error::backend(backend_name, message);
         signal_ready(Err(Error::backend(backend_name, message)));
@@ -229,123 +227,45 @@ fn record_impl(
     };
     let trace_path = temp_dir.path.join("capture.trace");
 
-    let mut cmd = std::process::Command::new(&xctrace_bin);
-    cmd.args([
-        "record",
-        "--quiet",
-        "--no-prompt",
-        "--template",
-        "Time Profiler",
-        "--attach",
-        &target.pid.to_string(),
-        "--output",
-    ])
-    .arg(&trace_path)
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped())
-    .process_group(0);
-
-    if let Some(limit) = opts.duration {
-        let ms = limit.as_millis().max(100);
-        cmd.args(["--time-limit", &format!("{ms}ms")]);
+    let mut ready = false;
+    let result = run_recorder(
+        &xctrace_bin,
+        &trace_path,
+        target,
+        opts,
+        session_stop,
+        || {
+            ready = true;
+            signal_ready(Ok(()));
+        },
+    );
+    // A recorder can exit on its own (e.g. when the target exits). Wake a
+    // caller waiting for Ctrl+C even when no duration was specified.
+    if ready || result.is_ok() {
+        opts.stop.request_stop();
     }
-
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(io_err) => {
-            let msg = format!("spawning xctrace record: {io_err}");
-            signal_ready(Err(Error::backend(backend_name, msg.clone())));
-            return Err(Error::backend(backend_name, msg));
+    let elapsed = match result {
+        Ok(elapsed) => {
+            // A short capture can finish before we observe the notification.
+            if !ready {
+                signal_ready(Ok(()));
+            }
+            elapsed
+        }
+        Err(detail) => {
+            if !ready {
+                signal_ready(Err(Error::backend(backend_name, detail.clone())));
+            }
+            return Err(Error::backend(backend_name, detail));
         }
     };
-
-    // Watch briefly for immediate attach/authorization failures before signaling ready.
-    let probe_start = Instant::now();
-    while probe_start.elapsed() < Duration::from_millis(350) {
-        if let Ok(Some(status)) = child.try_wait() {
-            if !status.success() || !trace_path.exists() {
-                let stderr = read_pipe(&mut child.stderr);
-                let stdout = read_pipe(&mut child.stdout);
-                let detail = first_nonempty(&stderr, &stdout)
-                    .unwrap_or_else(|| format!("xctrace record exited with {status}"));
-                signal_ready(Err(Error::backend(backend_name, detail.clone())));
-                return Err(Error::backend(backend_name, detail));
-            }
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-
-    signal_ready(Ok(()));
-    let started = Instant::now();
-    let mut sigint_sent_at: Option<Instant> = None;
-
-    loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            if !status.success() && !trace_path.exists() {
-                let stderr = read_pipe(&mut child.stderr);
-                let stdout = read_pipe(&mut child.stdout);
-                let detail = first_nonempty(&stderr, &stdout)
-                    .unwrap_or_else(|| format!("xctrace record failed with {status}"));
-                return Err(Error::backend(backend_name, detail));
-            }
-            break;
-        }
-
-        let stop_now = opts.stop.stop_requested() || session_stop.stop_requested();
-        let early_interrupt = match opts.duration {
-            // When `--time-limit` was given to `xctrace`, let `xctrace` finish its
-            // own recording window (including first-boot Instruments `DTServiceHub`
-            // XPC daemon cold start, which can take 80-180s on loaded Intel macOS
-            // VMs) unless `opts.stop` fired early (Ctrl+C / child exit) or
-            // `xctrace` exceeded a 300s grace window.
-            Some(limit) => {
-                (opts.stop.stop_requested()
-                    && started.elapsed().saturating_add(Duration::from_millis(80)) < limit)
-                    || started.elapsed() > limit.saturating_add(Duration::from_secs(300))
-            }
-            None => stop_now,
-        };
-
-        if early_interrupt && sigint_sent_at.is_none() {
-            const SIGINT: i32 = 2;
-            unsafe extern "C" {
-                fn kill(pid: i32, sig: i32) -> i32;
-            }
-            if let Ok(pid_i32) = i32::try_from(child.id()) {
-                unsafe {
-                    let _ = kill(pid_i32, SIGINT);
-                }
-            }
-            sigint_sent_at = Some(Instant::now());
-        }
-        if sigint_sent_at.is_some_and(|at| at.elapsed() > Duration::from_secs(45)) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(Error::backend(
-                backend_name,
-                "xctrace record did not finish writing trace after SIGINT",
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-
-    let elapsed = opts
-        .duration
-        .map(|d| d.min(started.elapsed()))
-        .unwrap_or_else(|| started.elapsed());
-
-    if !trace_path.exists() {
-        let stderr = read_pipe(&mut child.stderr);
-        let stdout = read_pipe(&mut child.stdout);
-        let detail = first_nonempty(&stderr, &stdout)
-            .unwrap_or_else(|| "xctrace record produced no .trace bundle".to_string());
-        return Err(Error::backend(backend_name, detail));
-    }
-
+    let export_started = Instant::now();
     let xml = export_time_profile_xml(&xctrace_bin, &trace_path)
         .map_err(|err| Error::backend(backend_name, err))?;
+    tracing::info!(
+        elapsed_ms = export_started.elapsed().as_millis() as u64,
+        "xctrace export complete"
+    );
     let (stacks, samples) =
         parse_time_profile_xml(&xml, target.pid, opts.language_unwind, MachCpu::host())
             .map_err(|err| Error::backend(backend_name, err))?;
@@ -360,6 +280,253 @@ fn record_impl(
         samples,
         raw_cpuprofile: None,
     })
+}
+
+// First-boot Instruments startup can take minutes on Intel VMs. This
+// budget applies even when waiting for an open-ended capture to start.
+const START_TIMEOUT: Duration = Duration::from_secs(300);
+const SAVE_TIMEOUT: Duration = Duration::from_secs(45);
+
+#[cfg(target_os = "macos")]
+fn run_recorder(
+    xctrace_bin: &Path,
+    trace_path: &Path,
+    target: &Target,
+    opts: &RecordOptions,
+    session_stop: &anyprof_core::StopGate,
+    mut on_start: impl FnMut(),
+) -> Result<Duration, String> {
+    use std::os::unix::process::CommandExt as _;
+
+    let notification = StartNotification::register()?;
+    // Do not leave child pipes unread until exit. A full pipe would block
+    // Instruments while we wait for it. Keep diagnostics with the temp trace.
+    let log_path = trace_path.with_extension("log");
+    let log = std::fs::File::create(&log_path).map_err(|e| format!("creating xctrace log: {e}"))?;
+    let mut cmd = std::process::Command::new(xctrace_bin);
+    cmd.args([
+        "record",
+        "--quiet",
+        "--no-prompt",
+        "--template",
+        "Time Profiler",
+        "--attach",
+        &target.pid.to_string(),
+        "--output",
+    ])
+    .arg(trace_path)
+    .stdin(std::process::Stdio::null())
+    .args(["--notify-tracing-started", &notification.name])
+    .stdout(
+        log.try_clone()
+            .map_err(|e| format!("opening xctrace log: {e}"))?,
+    )
+    .stderr(log)
+    .process_group(0);
+
+    if let Some(limit) = opts.duration {
+        let ms = limit.as_millis().max(100);
+        cmd.args(["--time-limit", &format!("{ms}ms")]);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawning xctrace record: {e}"))?;
+    let launched = Instant::now();
+    let mut started: Option<Instant> = None;
+    let mut interrupted: Option<Instant> = None;
+    let mut timed_out = false;
+    tracing::info!(pid = child.id(), "waiting for xctrace to start");
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("waiting for xctrace record: {err}"));
+            }
+            Ok(None) => {}
+        }
+        if started.is_none()
+            && interrupted.is_none()
+            && notification.received().inspect_err(|_| {
+                let _ = child.kill();
+                let _ = child.wait();
+            })?
+        {
+            tracing::info!(
+                startup_ms = launched.elapsed().as_millis() as u64,
+                "xctrace started"
+            );
+            started = Some(Instant::now());
+            on_start();
+        }
+
+        if let Some(sent) = interrupted {
+            if sent.elapsed() >= SAVE_TIMEOUT {
+                let _ = child.kill();
+                break child
+                    .wait()
+                    .map_err(|e| format!("reaping xctrace record: {e}"))?;
+            }
+        } else {
+            let elapsed = started.map(|t| t.elapsed());
+            let stopped = opts.stop.stop_requested() || session_stop.stop_requested();
+            let reason = interrupt_reason(launched.elapsed(), elapsed, opts.duration, stopped);
+            if let Some(reason) = reason {
+                timed_out = reason == Interrupt::Timeout;
+                tracing::info!(
+                    ?reason,
+                    elapsed_ms = launched.elapsed().as_millis() as u64,
+                    "stopping xctrace"
+                );
+                const SIGINT: i32 = 2;
+                unsafe extern "C" {
+                    fn kill(pid: i32, sig: i32) -> i32;
+                }
+                if let Ok(pid) = i32::try_from(child.id()) {
+                    // SAFETY: child has not been reaped and owns this PID.
+                    unsafe {
+                        let _ = kill(pid, SIGINT);
+                    }
+                }
+                interrupted = Some(Instant::now());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    let elapsed = interrupted
+        .unwrap_or_else(Instant::now)
+        .saturating_duration_since(started.unwrap_or(launched));
+    tracing::info!(
+        %status, timed_out, notified = started.is_some(),
+        elapsed_ms = launched.elapsed().as_millis() as u64,
+        "xctrace record exited"
+    );
+    if !trace_path.exists() {
+        let phase = if started.is_some() {
+            "recording"
+        } else {
+            "startup"
+        };
+        let reason = if timed_out {
+            "xctrace record timed out without a trace"
+        } else if status.success() {
+            "xctrace record produced no .trace bundle"
+        } else {
+            "xctrace record failed"
+        };
+        return Err(format!(
+            "{reason} ({phase}, {:.1}s, {status}){}",
+            launched.elapsed().as_secs_f64(),
+            diagnostic_tail(&log_path)
+        ));
+    }
+    Ok(opts.duration.map_or(elapsed, |limit| elapsed.min(limit)))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Interrupt {
+    Requested,
+    Timeout,
+}
+
+fn interrupt_reason(
+    since_launch: Duration,
+    recording: Option<Duration>,
+    limit: Option<Duration>,
+    stopped: bool,
+) -> Option<Interrupt> {
+    // At the normal deadline the CLI calls Session::stop(). Instruments
+    // already has --time-limit and must be allowed to finish writing.
+    if stopped && !matches!((recording, limit), (Some(t), Some(d)) if t >= d) {
+        return Some(Interrupt::Requested);
+    }
+    let overdue = match (recording, limit) {
+        (None, _) => since_launch >= START_TIMEOUT,
+        (Some(t), Some(d)) => t >= d.saturating_add(SAVE_TIMEOUT),
+        (Some(_), None) => false,
+    };
+    overdue.then_some(Interrupt::Timeout)
+}
+
+#[cfg(target_os = "macos")]
+fn diagnostic_tail(path: &Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX: u64 = 4096;
+    let mut bytes = Vec::new();
+    if let Ok(mut file) = std::fs::File::open(path) {
+        let len = file.metadata().map_or(0, |m| m.len());
+        if file.seek(SeekFrom::Start(len.saturating_sub(MAX))).is_ok() {
+            let _ = file.take(MAX).read_to_end(&mut bytes);
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    if text.trim().is_empty() {
+        String::new()
+    } else {
+        format!(": {}", text.trim())
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct StartNotification {
+    name: String,
+    token: i32,
+}
+
+#[cfg(target_os = "macos")]
+impl StartNotification {
+    fn register() -> Result<Self, String> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!(
+            "dev.anyprof.tracing.{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let key = std::ffi::CString::new(name.as_str()).expect("numeric suffixes contain no NUL");
+        let mut token = -1;
+        unsafe extern "C" {
+            fn notify_register_check(name: *const std::ffi::c_char, token: *mut i32) -> u32;
+        }
+        // SAFETY: NUL-terminated name and writable token live through the call.
+        let rc = unsafe { notify_register_check(key.as_ptr(), &mut token) };
+        if rc != 0 {
+            return Err(format!("registering xctrace start notification: {rc}"));
+        }
+        let notification = Self { name, token };
+        // Darwin sets the first check to true even if nothing was posted.
+        notification.received()?;
+        Ok(notification)
+    }
+
+    fn received(&self) -> Result<bool, String> {
+        unsafe extern "C" {
+            fn notify_check(token: i32, check: *mut i32) -> u32;
+        }
+        let mut changed = 0;
+        // SAFETY: the token stays registered until Drop and changed is writable.
+        let rc = unsafe { notify_check(self.token, &mut changed) };
+        if rc != 0 {
+            return Err(format!("checking xctrace start notification: {rc}"));
+        }
+        Ok(changed != 0)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for StartNotification {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn notify_cancel(token: i32) -> u32;
+        }
+        // SAFETY: register created this token and this is its sole owner.
+        unsafe {
+            notify_cancel(self.token);
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -406,27 +573,6 @@ fn export_time_profile_xml(xctrace_bin: &Path, trace_path: &Path) -> Result<Stri
         }
     }
     Err(format!("xctrace export failed: {last_err}"))
-}
-
-#[cfg(target_os = "macos")]
-fn read_pipe<R: std::io::Read>(pipe: &mut Option<R>) -> String {
-    let Some(mut reader) = pipe.take() else {
-        return String::new();
-    };
-    let mut buf = String::new();
-    let _ = reader.read_to_string(&mut buf);
-    buf.trim().to_string()
-}
-
-#[cfg(target_os = "macos")]
-fn first_nonempty(a: &str, b: &str) -> Option<String> {
-    if !a.is_empty() {
-        Some(a.to_string())
-    } else if !b.is_empty() {
-        Some(b.to_string())
-    } else {
-        None
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1075,6 +1221,89 @@ mod tests {
     use super::parse_time_profile_xml;
     use crate::macho::MachCpu;
     use anyprof_core::{LanguageUnwind, Runtime};
+
+    #[test]
+    fn startup_timeout_and_recording_deadline_are_independent() {
+        use super::{Interrupt, SAVE_TIMEOUT, START_TIMEOUT, interrupt_reason};
+        use std::time::Duration;
+        let limit = Duration::from_secs(1);
+        let late = START_TIMEOUT + limit;
+        for duration in [None, Some(limit)] {
+            assert_eq!(
+                interrupt_reason(START_TIMEOUT, None, duration, false),
+                Some(Interrupt::Timeout)
+            );
+            assert_eq!(
+                interrupt_reason(START_TIMEOUT, None, duration, true),
+                Some(Interrupt::Requested)
+            );
+            assert_eq!(
+                interrupt_reason(late, Some(Duration::ZERO), duration, true),
+                Some(Interrupt::Requested)
+            );
+            assert_eq!(interrupt_reason(late, Some(limit), duration, false), None);
+        }
+        // The CLI stops the session at the normal deadline. Let --time-limit
+        // finish saving, but bound the wait if Instruments hangs.
+        assert_eq!(interrupt_reason(late, Some(limit), Some(limit), true), None);
+        assert_eq!(
+            interrupt_reason(late, Some(limit + SAVE_TIMEOUT), Some(limit), true),
+            Some(Interrupt::Timeout)
+        );
+        assert_eq!(interrupt_reason(late, Some(late), None, false), None);
+        assert_eq!(
+            interrupt_reason(late, Some(late), None, true),
+            Some(Interrupt::Requested)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn start_notification_requires_a_post_and_is_per_recording() {
+        unsafe extern "C" {
+            fn notify_post(name: *const std::ffi::c_char) -> u32;
+        }
+        let first = super::StartNotification::register().unwrap();
+        let second = super::StartNotification::register().unwrap();
+        assert!(!first.received().unwrap());
+        let key = std::ffi::CString::new(first.name.as_str()).unwrap();
+        // SAFETY: key is NUL-terminated and valid for the duration of the call.
+        assert_eq!(unsafe { notify_post(key.as_ptr()) }, 0);
+        // Darwin can deliver the post asynchronously.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !first.received().unwrap() {
+            assert!(std::time::Instant::now() < until, "missing notification");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!second.received().unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn early_exit_uses_bounded_diagnostics_and_never_reports_a_timeout() {
+        use anyprof_core::{RecordOptions, StopGate, Target};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = super::TempTraceDir::new(std::process::id()).unwrap();
+        let bin = dir.path.join("fake-xctrace");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\nprintf '%09000d' 0 >&2\necho denied >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result = super::run_recorder(
+            &bin,
+            &dir.path.join("capture.trace"),
+            &Target { pid: 1 },
+            &RecordOptions::default(),
+            &StopGate::new(),
+            || panic!("false readiness"),
+        )
+        .unwrap_err();
+        assert!(result.ends_with("denied"));
+        assert!(!result.contains("timed out"));
+        assert!(result.len() < 4300);
+    }
 
     #[test]
     fn parses_xctrace_rows_resolves_ref_nodes_demangles_rust_and_filters_pid() {
