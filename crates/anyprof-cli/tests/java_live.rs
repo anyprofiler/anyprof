@@ -304,10 +304,21 @@ fn java_on_path() -> Option<PathBuf> {
         return None;
     }
     let text = String::from_utf8_lossy(&found.stdout);
-    text.lines()
-        .find(|line| !line.trim().is_empty())
-        .map(|line| PathBuf::from(line.trim()))
-        .filter(|path| path.is_file())
+    let java = PathBuf::from(text.lines().map(str::trim).find(|line| !line.is_empty())?);
+    // macOS ships both /usr/bin/java and /usr/bin/javac even without a JDK.
+    #[cfg(target_os = "macos")]
+    if java == Path::new("/usr/bin/java") {
+        let home = Command::new("/usr/libexec/java_home")
+            .arg("-F")
+            .output()
+            .ok()?;
+        if !home.status.success() {
+            return None;
+        }
+        return resolve_java(std::str::from_utf8(&home.stdout).ok()?.trim())
+            .filter(|java| java.with_file_name("javac").is_file());
+    }
+    java.is_file().then_some(java)
 }
 
 #[cfg(any(
