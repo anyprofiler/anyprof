@@ -111,43 +111,49 @@ fn record_one(python: &Path) {
 import sys
 path = sys.argv[1]
 def caller():
-    with open(path, "wb") as handle:
-        handle.write((1).to_bytes(8, "little"))
     spin_é()
 def spin_é():
     x = 0
+    with open(path, "wb") as handle:
+        handle.write(b"\x01")
     while True:
         x = x + 1
 caller()
 "#,
     )
     .unwrap();
-    let counter = dir.join("counter");
-    std::fs::write(&counter, [0u8; 8]).unwrap();
+    let ready = dir.join("ready");
     let mut child = Command::new(python)
         .arg(&script)
-        .arg(&counter)
+        .arg(&ready)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .spawn()
         .expect("spawn busy python");
     let pid = child.id();
     let started = std::time::Instant::now();
-    while started.elapsed() < Duration::from_secs(10) {
-        if read_counter(&counter) > 0 {
-            break;
+    let failure = loop {
+        if let Some(status) = child.try_wait().expect("poll Python fixture") {
+            break Some(format!("exited before signaling readiness ({status})"));
+        }
+        if std::fs::read(&ready).is_ok_and(|bytes| bytes == [1]) {
+            break None;
+        }
+        if started.elapsed() >= Duration::from_secs(10) {
+            break Some("did not reach spin_é within 10s".to_string());
         }
         std::thread::sleep(Duration::from_millis(10));
-    }
-    if read_counter(&counter) == 0 {
+    };
+    if let Some(reason) = failure {
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);
+        let message = format!("Python fixture ({} pid {pid}) {reason}", python.display());
         if std::env::var("ANYPROF_REQUIRE_NATIVE").ok().as_deref() == Some("1") {
-            panic!("the Python fixture did not increment its counter");
+            panic!("{message}");
         }
-        eprintln!("skipping CLI python sample: fixture counter stayed at 0");
+        eprintln!("skipping CLI python sample: {message}");
         return;
     }
     let output_dir = dir.join("out");
@@ -297,23 +303,6 @@ fn interpreters() -> Vec<std::path::PathBuf> {
         eprintln!("skipping CLI python sample: no interpreter");
     }
     found
-}
-
-#[cfg(any(
-    target_os = "macos",
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    all(windows, target_arch = "x86_64"),
-))]
-fn read_counter(path: &Path) -> u64 {
-    let bytes = std::fs::read(path).unwrap_or_default();
-    if bytes.len() < 8 {
-        0
-    } else {
-        u64::from_le_bytes(bytes[..8].try_into().unwrap())
-    }
 }
 
 #[cfg(any(

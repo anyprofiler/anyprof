@@ -37,7 +37,12 @@ use std::time::Duration;
 const SOURCE: &str = r#"
 public class AnyprofSpin {
   static volatile long sink;
-  public static void caller() {
+  public static void caller(String readyPath) throws Exception {
+    // Exercise the same hot method before signaling that sampling can start.
+    for (int i = 0; i < 100000; i++) {
+      spin();
+    }
+    java.nio.file.Files.write(java.nio.file.Path.of(readyPath), new byte[]{1});
     while (true) {
       spin();
     }
@@ -49,8 +54,8 @@ public class AnyprofSpin {
     }
     sink = y;
   }
-  public static void main(String[] args) {
-    caller();
+  public static void main(String[] args) throws Exception {
+    caller(args[0]);
   }
 }
 "#;
@@ -150,24 +155,41 @@ fn record_one(java: &Path) {
         "javac failed\n{}",
         String::from_utf8_lossy(&compiled.stderr)
     );
+    let ready = dir.join("ready");
     let mut child = Command::new(java)
         .arg("-XX:CompileCommand=dontinline,AnyprofSpin.spin")
         .arg("-cp")
         .arg(&dir)
         .arg("AnyprofSpin")
+        .arg(&ready)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .spawn()
         .expect("spawn busy java");
     let pid = child.id();
-    std::thread::sleep(Duration::from_millis(800));
-    if child.try_wait().ok().flatten().is_some() {
-        let _ = std::fs::remove_dir_all(&dir);
-        if required() {
-            panic!("the Java fixture exited before sampling");
+    let started = std::time::Instant::now();
+    let failure = loop {
+        if let Some(status) = child.try_wait().expect("poll Java fixture") {
+            break Some(format!("exited before signaling readiness ({status})"));
         }
-        eprintln!("skipping CLI java sample: the fixture exited");
+        if std::fs::read(&ready).is_ok_and(|bytes| bytes == [1]) {
+            break None;
+        }
+        if started.elapsed() >= Duration::from_secs(10) {
+            break Some("did not finish warmup within 10s".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    if let Some(reason) = failure {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        let message = format!("Java fixture ({} pid {pid}) {reason}", java.display());
+        if required() {
+            panic!("{message}");
+        }
+        eprintln!("skipping CLI java sample: {message}");
         return;
     }
     let output_dir = dir.join("out");
