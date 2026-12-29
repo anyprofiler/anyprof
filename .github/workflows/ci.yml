@@ -13,8 +13,11 @@ env:
 
 jobs:
   test:
-    name: ${{ matrix.os }} (Go ${{ matrix.go }})
+    name: Platform tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      # The compatibility tests must use the installed version of Go.
+      GOTOOLCHAIN: local
     strategy:
       fail-fast: false
       matrix:
@@ -23,7 +26,6 @@ jobs:
         # job is not Intel coverage. Go 1.22 keeps the header textStart.
         # Go 1.26 writes that word as zero; both are live-sampled.
         os: [macos-latest, macos-15-intel, windows-latest, ubuntu-latest, ubuntu-24.04-arm]
-        go: ["1.22.x", "1.26.x"]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -42,7 +44,8 @@ jobs:
           node-version: 22
       - uses: actions/setup-go@v5
         with:
-          go-version: ${{ matrix.go }}
+          go-version: "1.26.x"
+          cache: false
       - uses: actions/setup-python@v5
         id: py311
         with:
@@ -75,8 +78,10 @@ jobs:
           distribution: temurin
           java-version: "25"
       - name: Format
+        if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all --check
       - name: Clippy
+        shell: bash
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy -p anyprof-cli --all-targets --features self-update -- -D warnings
@@ -161,6 +166,7 @@ jobs:
         env:
           ANYPROF_REQUIRE_NATIVE: "1"
           ANYPROF_PYTHON_314: ${{ steps.py314.outputs.python-path }}
+          ANYPROF_LIVE_ARTIFACTS: ${{ runner.temp }}/live-sampling
         run: |
           set -eu
           sudo sysctl kernel.perf_event_paranoid=1
@@ -184,25 +190,16 @@ jobs:
           echo "perf_event_paranoid=$(cat /proc/sys/kernel/perf_event_paranoid)"
           echo "kptr_restrict=$(cat /proc/sys/kernel/kptr_restrict)"
           echo "ptrace_scope=$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo absent)"
-      - name: Test
+      - name: Run workspace tests with Go 1.26 and the native runtime matrix
+        shell: bash
         run: |
-          cargo test --workspace --locked
-          cargo test -p anyprof-cli --features self-update --bins --test cli --locked
+          go env GOVERSION | grep -E '^go1[.]26[.]'
+          # Run the viewer separately below, with the platform-specific Chrome requirement.
+          cargo test --workspace --locked -- --skip viewer_renders_profiles_in_headless_chrome
         env:
-          # x86_64/macOS/Windows runner images ship Chrome; ubuntu-24.04-arm does not.
-          ANYPROF_REQUIRE_CHROME: ${{ matrix.os != 'ubuntu-24.04-arm' && '1' || '0' }}
-          ANYPROF_SMOKE_ARTIFACTS: ${{ runner.temp }}/web-smoke
-          # macOS samples C++, Rust, and Go under sudo. Ubuntu samples them
-          # after the sysctl step. Windows samples them as the same user. A
-          # skip is a failure. The MSRV job does not set this and does not
-          # change sysctls. musl is cargo check only, above. Go fixtures use
-          # the toolchain from setup-go. Python fixtures use the four
-          # setup-python interpreters and Temurin 17, 21, and 25. They run
-          # inside this job, so each Go version also samples 3.11, 3.12, 3.13,
-          # 3.14, and those three HotSpot releases. The MSRV job does not
-          # install a JDK and does not set ANYPROF_REQUIRE_NATIVE. A JDK that
-          # happens to be on that image may skip a documented permission denial.
-          # This matrix must not.
+          ANYPROF_LIVE_ARTIFACTS: ${{ runner.temp }}/live-sampling
+          # Require real samples on every platform. The separate MSRV job
+          # allows optional runtime tests to skip when tools are missing.
           ANYPROF_REQUIRE_NATIVE: "1"
           ANYPROF_JAVA_17: ${{ steps.java17.outputs.path }}
           ANYPROF_JAVA_21: ${{ steps.java21.outputs.path }}
@@ -211,68 +208,81 @@ jobs:
           ANYPROF_PYTHON_312: ${{ steps.py312.outputs.python-path }}
           ANYPROF_PYTHON_313: ${{ steps.py313.outputs.python-path }}
           ANYPROF_PYTHON_314: ${{ steps.py314.outputs.python-path }}
-      - name: Verify non-root macOS sampling via xctrace and anyprof setup (no sudo)
-        if: startsWith(matrix.os, 'macos-')
+      - name: CLI with self-update
+        run: cargo test -p anyprof-cli --features self-update --bins --test cli --locked
+      - name: Viewer in headless Chrome
+        run: cargo test --locked -p anyprof-cli --test web_smoke
         env:
-          PY314: ${{ steps.py314.outputs.python-path }}
-        run: |
-          set -eu
-          cargo build -p anyprof-cli --locked
-          cat << 'EOF' > /tmp/nonroot_burn.cpp
-          #include <cstdint>
-          __attribute__((noinline)) uint64_t burn_xctrace(uint64_t x) {
-              for (int i = 0; i < 4096; ++i) {
-                  x = x * 6364136223846793005ULL + 1442695040888963407ULL;
-                  asm volatile("" : "+r"(x));
-              }
-              return x;
-          }
-          int main() {
-              volatile uint64_t sink = 1;
-              while (true) { sink = burn_xctrace(sink); }
-          }
-          EOF
-          clang++ -std=c++17 -O1 -g -fno-omit-frame-pointer -o /tmp/nonroot_burn /tmp/nonroot_burn.cpp
-          /tmp/nonroot_burn &
-          BURN_PID=$!
-          trap 'kill "$BURN_PID" 2>/dev/null || true' EXIT
-          sleep 0.2
-
-          # 1. Zero-config / zero-sudo / zero-DevToolsSecurity sampling via Instruments xctrace.
-          # Apple Virtualization.framework arm64 VMs (kern.hv_vmm_present=1 on arm64) omit
-          # hardware PMU counters needed by Time Profiler; Intel runners and bare-metal Macs have them.
-          VMM_PRESENT=$(/usr/sbin/sysctl -n kern.hv_vmm_present 2>/dev/null || echo 0)
-          if [ "$(uname -m)" != "arm64" ] || [ "$VMM_PRESENT" != "1" ]; then
-            ./target/debug/anyprof rec -b xctrace -p "$BURN_PID" -d 1s -f collapsed -o /tmp/nonroot-xc.collapsed
-            grep -q "burn_xctrace" /tmp/nonroot-xc.collapsed
-            ./target/debug/anyprof rec -p "$BURN_PID" -d 1s -f collapsed -o /tmp/nonroot-fallback.collapsed
-            grep -q "burn_xctrace" /tmp/nonroot-fallback.collapsed
-          else
-            echo "Skipping xctrace Time Profiler PMU check on arm64 guest VM (kern.hv_vmm_present=1)"
-          fi
-
-          # 2. Mach task_for_pid sampling without sudo after 'anyprof setup --yes'
-          sudo /usr/sbin/DevToolsSecurity -enable
-          sudo security authorizationdb write system.privilege.taskport.debug allow
-          sudo security authorizationdb write system.privilege.taskport allow
-          ./target/debug/anyprof setup --yes --binary ./target/debug/anyprof
-          codesign -dv --entitlements - ./target/debug/anyprof
-          ANYPROF_DISABLE_XCTRACE=1 ./target/debug/anyprof rec -p "$BURN_PID" -d 1s -f collapsed -o /tmp/nonroot-mach.collapsed
-          grep -q "burn_xctrace" /tmp/nonroot-mach.collapsed
-
-          printf 'def nonroot_spin():\n    x = 0\n    while True:\n        x += 1\nnonroot_spin()\n' > /tmp/nonroot_spin.py
-          codesign -dv "$PY314" || true
-          ANYPROF_DISABLE_XCTRACE=1 ./target/debug/anyprof rec -d 2s -f collapsed -o /tmp/nonroot-py.collapsed -- "$PY314" -S /tmp/nonroot_spin.py
-          grep -q "\[python\] nonroot_spin" /tmp/nonroot-py.collapsed
+          # ARM Ubuntu is the only image without Chrome.
+          ANYPROF_REQUIRE_CHROME: ${{ matrix.os != 'ubuntu-24.04-arm' && '1' || '0' }}
+          ANYPROF_SMOKE_ARTIFACTS: ${{ runner.temp }}/web-smoke
       - name: Upload viewer screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: web-smoke-${{ matrix.os }}-go-${{ matrix.go }}
+          name: web-smoke-${{ matrix.os }}
           path: ${{ runner.temp }}/web-smoke
           if-no-files-found: ignore
+      # Reuse this runner and its Rust build. Only these suites compile Go
+      # programs (including cgo, stripped binaries and cross-compiled images).
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22.x"
+          cache: false
+      - name: Go 1.22 compatibility and live sampling
+        shell: bash
+        env:
+          ANYPROF_REQUIRE_NATIVE: "1"
+        run: |
+          go env GOVERSION | grep -E '^go1[.]22[.]'
+          cargo test --locked -p anyprof-native --lib go_sym::
+          cargo test --locked -p anyprof-go
+          cargo test --locked -p anyprof-cli --test go_live
+      - name: Upload live sampling failures
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-sampling-${{ matrix.os }}
+          path: ${{ runner.temp }}/live-sampling
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Build
         run: cargo build --workspace --locked
+
+  macos-sampling:
+    name: Non-root sampling (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        id: py314
+        with:
+          python-version: "3.14"
+      - run: cargo build -p anyprof-cli --locked
+      - name: Check retry and sample validation rules
+        run: bash .github/scripts/test-macos-sampling.sh
+      - name: Verify Instruments, native fallback and signed Mach sampling
+        env:
+          PY314: ${{ steps.py314.outputs.python-path }}
+          RUST_LOG: anyprof_native::xctrace=info
+        run: bash .github/scripts/macos-sampling.sh
+      - name: Upload sampling diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nonroot-${{ matrix.os }}
+          path: ${{ runner.temp }}/nonroot-sampling
+          if-no-files-found: ignore
+          retention-days: 7
 
   msrv:
     name: msrv (Rust 1.88)

@@ -240,6 +240,8 @@ cargo build --workspace
 
 - Toolchain: pinned to Rust `1.99.1` (`rust-toolchain.toml`), Rust Edition 2024, MSRV `1.88`.
 - Live test env vars: set `ANYPROF_REQUIRE_CHROME=1` (optional `ANYPROF_CHROME=<path>`) to require headless Chrome smoke tests in `anyprof-cli`, and `ANYPROF_REQUIRE_NATIVE=1` to fail instead of skipping native/runtime live tests when permissions or compilers are missing.
+- Set `ANYPROF_LIVE_ARTIFACTS` to a directory to keep profiles and CLI logs from failed `spawn_live` tests. Set `RUST_LOG=anyprof_native::xctrace=info` to see Instruments startup, recording and export timings.
+- CI runs the full suite with Go 1.26 on each platform and repeats the Go-specific tests with Go 1.22. Separate macOS jobs verify non-root recording and retain diagnostic logs and folded profiles for seven days. Only those jobs retry a recording once if Instruments times out without producing a trace.
 - Releases: bump `[workspace.package].version` in `Cargo.toml` on `main`, tag `vX.Y.Z`, and push the tag to trigger `cargo-dist` builds in `.github/workflows/release.yml`.
 
 ## License
